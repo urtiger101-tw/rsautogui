@@ -1,8 +1,8 @@
 # rsautogui
 
-Rust-powered Windows desktop automation for AI agents: image recognition, Win32 app control, an MCP server, and reusable Skills.
+Rust-powered Windows desktop automation for AI agents: UI Automation, image recognition, Win32 app control, an MCP server, and reusable Skills.
 
-rsautogui 提供 Rust 原生桌面自動化，包含畫面辨識、Windows App 控制、MCP 與 Agent Skills。Rust library 的 crate 名稱維持 `autogui`，CLI 維持 `autogui-control`，以保留既有使用方式。
+rsautogui 提供 Rust 原生桌面自動化，包含 Windows UI Automation、畫面辨識、Win32 App 控制、MCP 與 Agent Skills。Rust library 的 crate 名稱維持 `autogui`，CLI 維持 `autogui-control`，以保留既有使用方式。
 
 The `autogui` library is independently implemented in Rust and modeled on PyAutoGUI 0.9.x. It provides mouse and keyboard input, fail-safe handling, primary-screen capture, image matching, and Windows window control. This project is not affiliated with PyAutoGUI.
 
@@ -75,9 +75,9 @@ CLI 的結束碼可用於腳本判斷，失敗時 stderr 會說明原因（搭�
 | `0` | 成功 |
 | `1` | 操作失敗 |
 | `2` | 用法錯誤 |
-| `3` | 找不到視窗或圖片 |
+| `3` | 找不到視窗、圖片或 UI 元素 |
 | `4` | 逾時 |
-| `5` | 環境受阻：doctor 有失敗項、工作階段有阻擋項、Windows 拒絕（例如焦點已丟失） |
+| `5` | 環境受阻：doctor 有失敗項、工作階段有阻擋項、按下緊急停止（Ctrl+Alt+F12）或 Windows 拒絕（例如焦點已丟失） |
 | `6` | 觸發 fail-safe（游標到了主螢幕角落） |
 | `70` | 內部錯誤 |
 
@@ -85,14 +85,14 @@ CLI 的結束碼可用於腳本判斷，失敗時 stderr 會說明原因（搭�
 
 | 旗標 | 說明 |
 |---|---|
-| `--json` | 機器可讀輸出（`doctor`、`session status`、`list`、`wait`、`capture`、`type`、`locate`、`click`、`mcp config`、`-V`）；錯誤以 JSON 寫到 stderr。`mcp tools` 的輸出本來就是 JSON |
+| `--json` | 機器可讀輸出（`doctor`、`session status`、`list`、`wait`、`capture`、`type`、`paste`、`ui`、`settings`、`locate`、`click`、`mcp config`、`-V`）；錯誤以 JSON 寫到 stderr。`mcp tools` 的輸出本來就是 JSON |
 | `--quiet` | 不顯示成功訊息 |
 | `--no-color` | 只用 ASCII 符號、不著色；也可設定 `NO_COLOR` |
 | `--lang en\|zh` | 說明與訊息語言；依序為 `--lang`、`AUTOGUI_LANG`、Windows 介面語言，最後是英文 |
 | `-V`, `--version` | 版本；加 `--json` 顯示詳細資訊 |
 | `-h`, `--help`, `help <命令>` | 說明；`<命令> --help` 同樣可用 |
 
-全域旗標放在命令之前一律有效；放在命令之後也有效，但 `type` 例外：`type` 的文字原樣輸入，因此 `autogui-control type Notepad --json` 會輸入字面上的 `--json`。`--` 之後的參數一律當作文字。`--doctor` 是 `doctor` 的別名。
+全域旗標放在命令之前一律有效；放在命令之後也有效，但 `type` 與 `paste` 例外：輸入文字原樣送出，因此 `autogui-control type Notepad --json` 或 `autogui-control paste Notepad --json` 會送出字面上的 `--json`。`--` 之後的參數一律當作文字。`--doctor` 是 `doctor` 的別名。
 
 `mcp config` 只把設定片段輸出到 stdout（可直接存成 JSON／TOML），要修改的檔案與 `claude mcp add` 指令等說明寫到 stderr；加 `--json` 則輸出 `{host, file, snippet, command}`。
 
@@ -142,15 +142,18 @@ cargo build --release --workspace --all-features --locked
 | `input_failed` | 送出鍵鼠輸入失敗 | 是 |
 | `capture_failed` | 截圖失敗 | 是 |
 | `runtime_unavailable` | DLL 無法載入，或 EXE 與 DLL 版本不符 | 否 |
+| `element_not_found` | 找不到符合選擇器的 UI Automation 元素（重新 `ui_snapshot`） | 否 |
+| `ambiguous_element` | 選擇器符合多個 UI Automation 元素（縮小選擇條件） | 否 |
+| `stopped` | 使用者已按下緊急停止熱鍵（Ctrl+Alt+F12），須重啟 MCP 伺服器 | 否 |
 | `internal` | 其他錯誤 | 否 |
 
 個別回應的 `retryable` 以實際欄位為準。`hint` 會給出下一步，例如「重新執行 `windows_list`」。
 
 此外，伺服器提供 `logging` 能力與 `logging/setLevel`；螢幕保護程式的暫停租約會以 `notifications/message` 通知。`resources/list`、`resources/templates/list` 與 `prompts/list` 回傳空清單。
 
-**重要**：`click_at`、`pointer_move`、`drag`、`scroll` 使用最近一次 `capture` 或 `display_capture` 的 `capture_id`（60 秒內有效、單次使用）與截圖內座標。任何嘗試都會消耗憑證；輸入後應重新擷取，確認實際結果。輸入送出不代表任務完成。
+**重要**：`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll` 使用最近一次 `capture` 或 `display_capture` 的 `capture_id`（60 秒內有效、單次使用）與截圖內座標。`capture` 與 `display_capture` 支援選填 `max_width`（256–16384）等比例縮小回傳 PNG 以降低 token 與延遲，結果會附帶 `image` 與 `scale`；座標仍以回傳 PNG 像素為準，由伺服器自動映射回桌面座標，32×32 像素驗證仍比對原始解析度畫面。任何嘗試都會消耗憑證；輸入後應重新擷取，確認實際結果。輸入送出不代表任務完成。
 
-`app_launch` 預設停用，只有 MCP 程序設定 `AUTOGUI_ALLOW_LAUNCH=1` 時才會啟動既存的絕對路徑 `.exe`。Agent 適用的操作 Skill 隨包提供；指定顯示器與選配驅動見 [虛擬顯示器指南](docs/virtual-display.md)。
+`app_launch` 預設停用，只有 MCP 程序設定 `AUTOGUI_ALLOW_LAUNCH=1` 時才會啟動既存的絕對路徑 `.exe`。Agent 適用的操作 Skill 隨包提供（內含效能與加速指引）；UI Automation 細節見 [UI Automation 指南](docs/ui-automation.md)，指定顯示器與選配驅動見 [虛擬顯示器指南](docs/virtual-display.md)。
 
 ## 操作提示與動作紀錄
 
@@ -197,6 +200,18 @@ autogui-control session status          # 有阻擋項時結束碼非 0；--json
 
 MCP 對應唯讀工具 `session_status`。各情境與限制見 [無螢幕／無人值守指南](docs/headless.md)。
 
+## UI Automation 與剪貼簿輸入
+
+優先透過 Windows UI Automation 讀取視窗無障礙樹並以元素操作（不受 DPI、主題或字型影響），僅在畫布、遊戲或自繪介面再改用畫面辨識。完整用法與限制見 [UI Automation 指南](docs/ui-automation.md)。
+
+```powershell
+autogui-control ui snapshot "記事本"
+autogui-control ui click "記事本" --name "儲存" --role Button
+autogui-control ui set-value "記事本" --role Edit --text "Hello"
+autogui-control ui wait "記事本" --text "已儲存" --timeout 5
+autogui-control paste "記事本" "多語言 text ✓"    # 透過剪貼簿貼上並還原原剪貼簿文字
+```
+
 ## 畫面辨識與 App 控制
 
 完整操作方式見 [繁體中文指南](docs/recognition-app-control.md)。CLI 提供指定視窗的截圖、找圖、點擊與文字輸入；標題或圖像符合多個目標時會回報錯誤並停止。
@@ -235,7 +250,7 @@ The default `os` feature uses Enigo for real input and XCap for screen capture. 
 
 `with_fake` replaces mouse/keyboard/capture only. Window APIs still use Win32 and are not simulated; `autogui-control` refuses window operations without the `os` feature.
 
-Use the path to this checkout. The `opencv` compatibility feature enables normalized cross-correlation matching for `LocateOptions::confidence`; the implementation uses pure Rust FFT and integer integral images and does not require a system OpenCV installation. Every accepted FFT candidate is verified directly.
+Use the path to this checkout. The `opencv` compatibility feature enables normalized cross-correlation matching for `LocateOptions::confidence`; the implementation uses pure Rust FFT and integer integral images and does not require a system OpenCV installation. Every accepted FFT candidate is verified directly. Enable the optional `uia` feature on Windows for COM UI Automation types (`UiAutomation`, `UiSnapshot`, `UiSelector`).
 
 ## Cheat sheet
 
@@ -272,7 +287,7 @@ fn main() -> Result<()> {
 }
 ```
 
-**Emergency stop: Ctrl+Alt+F12.** With `Settings::stop_key` (default on) every mutating call returns `Error::Stopped` while the chord is held, and the MCP server latches it for the connection. **Fail-safe is on by default.** Mutating and screen-search calls check the configured primary-monitor corners before and after work, and during long searches, drags, repeated inputs and input intervals. Move the cursor to a corner to interrupt. New actions stop; key/button releases still run so input does not remain held. Every public mutating call also observes `Settings::pause`.
+**Emergency stop: Ctrl+Alt+F12.** With `Settings::stop_key` (default on) every mutating call returns `Error::Stopped` while the chord is held, and the MCP server latches it for the connection. **Fail-safe is on by default.** Mutating and screen-search calls check the configured primary-monitor corners before and after work, and during long searches, drags, repeated inputs and input intervals. Move the cursor to a corner to interrupt. New actions stop; key/button releases still run so input does not remain held. `drag_to`, `drag_rel`, and `drag_path` also release the held mouse button through a `Drop` guard if a custom tween or movement unwinds on panic. Every public mutating call also observes `Settings::pause`.
 
 `autogui::prelude` exports the common types (`AutoGui`, `LocateOptions`, `Rect`, `Box`, `Point`, `Size`, `Settings`, `Window`, `Error`, `Result`, and others). Tween functions live in `autogui::tweens`.
 
@@ -318,6 +333,8 @@ The installer tests use isolated fixture directories and never touch the real pr
 
 ```powershell
 .\tests\installer.ps1 -PackageRoot <payload directory>
+.\tests\inno-setup.ps1 -PackageRoot <payload directory>
+.\tests\mcp-protocol.ps1 -Executable .\target\release\autogui-control.exe
 ```
 
 ## 辨識效能
