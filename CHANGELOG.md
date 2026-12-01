@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 — 2026-12-02
 
 ### Added
 
@@ -9,6 +9,10 @@
 ### Changed
 
 - Skill: a **Speed** section. Tool calls take about 0.1 s and most of a task's time is the model's turn between calls, so the Skill now says to keep `run` `settle_ms` at 100–300 and wait with `wait_change` / `ui_wait`, to use the hover form (`pointer_move` + `capture`) only when it is needed, and to use `max_width` or a `region` for large captures.
+
+### Fixed
+
+- Library: `AutoGui::drag_to`, `drag_rel` and `drag_path` now release the held mouse button through a `Drop` guard if a custom tween or movement unwinds on panic, while preserving error propagation and avoiding duplicate releases.
 
 ## 0.3.0 — 2026-11-28
 
