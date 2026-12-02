@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Window activation under the foreground lock**: `Window::activate` no longer fails with `PermissionDenied("SetForegroundWindow")` whenever another application owns the foreground. A long-lived process such as the MCP server was refused on every call once the user or an earlier tool call had put a different window in front, which broke `locate`, `click_image`, `capture`, `hotkey` and `window_control activate`. When `SetForegroundWindow` is refused, `activate` now attaches to the foreground thread's input queue (`AttachThreadInput`, SPEC §2), brings the window to the top and detaches; the 500 ms foreground confirmation is unchanged. Activation that Windows still refuses (for example an elevated foreground window) returns `PermissionDenied` as before. No synthetic keystrokes are sent and no system setting is changed.
+
 ## 0.4.0 — 2026-12-02
 
 ### Fixed

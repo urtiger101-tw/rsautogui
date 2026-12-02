@@ -8,11 +8,13 @@ use crate::types::Rect;
 use crate::window::{Window, WindowSettings};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError};
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
+    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindowAsync, WM_CLOSE,
 };
 
 fn from_hwnd(hwnd: HWND) -> Result<Window> {
@@ -162,6 +164,51 @@ fn ensure_restored(window: &Window) -> Result<()> {
     Ok(())
 }
 
+/// Requests the foreground for `hwnd`. When Windows refuses because of the
+/// foreground lock (a long-lived process that neither owns the foreground
+/// nor received the last input event), retries while attached to the
+/// foreground thread's input queue (SPEC §2). Returns `false` when the
+/// request is still refused, for example when the foreground window is
+/// elevated; the caller confirms that the foreground actually changed.
+fn set_foreground(hwnd: HWND) -> bool {
+    // SAFETY: SetForegroundWindow takes the HWND by value and fails cleanly
+    // (returning 0) for invalid handles or when activation is refused.
+    if unsafe { SetForegroundWindow(hwnd) } != 0 {
+        return true;
+    }
+    // SAFETY: GetForegroundWindow has no arguments and only returns a handle value.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    // SAFETY: GetWindowThreadProcessId accepts any HWND and a null process-id
+    // pointer; GetCurrentThreadId has no arguments.
+    let (owner, current) = unsafe {
+        (
+            GetWindowThreadProcessId(foreground, std::ptr::null_mut()),
+            GetCurrentThreadId(),
+        )
+    };
+    if owner == 0 || owner == current {
+        return false;
+    }
+    // SAFETY: AttachThreadInput takes thread ids by value and fails cleanly
+    // (returning 0) when either thread is gone or UIPI forbids the attach.
+    if unsafe { AttachThreadInput(current, owner, 1) } == 0 {
+        return false;
+    }
+    // While attached, SetForegroundWindow is normally still refused, but
+    // BringWindowToTop activates the window as the foreground thread would.
+    // SAFETY: both calls take the HWND by value and fail cleanly (returning
+    // 0) for invalid handles; the detach always runs, so the input queues
+    // never stay shared after this function returns.
+    unsafe {
+        let granted = SetForegroundWindow(hwnd) != 0 || BringWindowToTop(hwnd) != 0;
+        AttachThreadInput(current, owner, 0);
+        granted
+    }
+}
+
 pub fn activate(window: &Window) -> Result<()> {
     let hwnd = ensure_window(window)?;
     if is_minimized(window)? {
@@ -175,9 +222,7 @@ pub fn activate(window: &Window) -> Result<()> {
     if unsafe { GetForegroundWindow() } == hwnd {
         return Ok(());
     }
-    // SAFETY: SetForegroundWindow takes the HWND by value and fails cleanly
-    // (returning 0) for invalid handles or when activation is refused.
-    if unsafe { SetForegroundWindow(hwnd) } == 0 {
+    if !set_foreground(hwnd) {
         return Err(Error::PermissionDenied("SetForegroundWindow"));
     }
     // Cross-thread activation can be asynchronous; the return from
