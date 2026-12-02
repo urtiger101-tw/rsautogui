@@ -223,6 +223,8 @@ pub(crate) fn move_cursor(point: Point) -> Result<()> {
             },
         },
     };
+    // SAFETY: `input` is a fully initialised, stack-local INPUT that outlives the call, the count of 1 matches the single
+    // element passed, and the size argument is `size_of::<INPUT>()` as SendInput requires.
     if unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) } != 1 {
         return Err(Error::Input(format!(
             "virtual desktop SendInput failed: {}",

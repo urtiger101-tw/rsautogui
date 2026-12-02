@@ -17,6 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 fn from_hwnd(hwnd: HWND) -> Result<Window> {
     let mut process_id = 0;
+    // SAFETY: GetWindowThreadProcessId tolerates any HWND value (it returns 0
+    // for invalid handles) and `process_id` is a live, writable u32 local.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
     if thread_id == 0 || process_id == 0 {
         return Err(Error::WindowNotFound);
@@ -31,10 +33,14 @@ fn from_hwnd(hwnd: HWND) -> Result<Window> {
 
 fn ensure_window(window: &Window) -> Result<HWND> {
     let hwnd = window.hwnd as HWND;
+    // SAFETY: IsWindow only validates the handle value and accepts any HWND,
+    // including stale ones; it dereferences no caller memory.
     if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
         return Err(Error::WindowNotFound);
     }
     let mut process_id = 0;
+    // SAFETY: any HWND value is accepted (0 is returned for invalid handles)
+    // and `process_id` is a live, writable u32 local.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) };
     if process_id != window.process_id || thread_id != window.thread_id {
         return Err(Error::WindowNotFound);
@@ -53,19 +59,27 @@ fn api_error(window: &Window, operation: &str) -> Error {
 
 pub fn title(window: &Window) -> Result<String> {
     let hwnd = ensure_window(window)?;
+    // SAFETY: SetLastError only writes this thread's last-error slot.
     unsafe {
         SetLastError(0);
     }
+    // SAFETY: GetWindowTextLengthW takes the HWND by value and fails cleanly
+    // (returning 0 and setting last-error) if it has become invalid.
     let length = unsafe { GetWindowTextLengthW(hwnd) };
+    // SAFETY: GetLastError only reads this thread's last-error slot.
     if length == 0 && unsafe { GetLastError() } != 0 {
         return Err(api_error(window, "GetWindowTextLengthW"));
     }
     let mut buffer = vec![0u16; length.max(0) as usize + 1];
+    // SAFETY: SetLastError only writes this thread's last-error slot.
     unsafe {
         SetLastError(0);
     }
+    // SAFETY: `buffer` is a live allocation of exactly `buffer.len()` u16s and
+    // GetWindowTextW writes at most that many units, including the terminator.
     let read = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
     if read == 0 {
+        // SAFETY: GetLastError only reads this thread's last-error slot.
         if unsafe { GetLastError() } != 0 {
             return Err(api_error(window, "GetWindowTextW"));
         }
@@ -74,14 +88,19 @@ pub fn title(window: &Window) -> Result<String> {
     Ok(String::from_utf16_lossy(&buffer[..read.max(0) as usize]))
 }
 
-pub fn rect(window: &Window) -> Result<Rect> {
-    let _dpi = DpiGuard::enter()?;
-    let hwnd = ensure_window(window)?;
+/// Reads the window rectangle without entering a [`DpiGuard`] or re-validating
+/// the handle. Callers must already hold a DPI guard (so the result is in
+/// physical pixels) and have checked the handle themselves. Returns `None`
+/// when GetWindowRect fails; the thread's last-error value is left untouched
+/// for the caller to report.
+fn rect_raw(hwnd: HWND) -> Option<Rect> {
     let mut rect = RECT::default();
+    // SAFETY: `rect` is a live, writable RECT local; GetWindowRect accepts any
+    // HWND value and fails cleanly for invalid handles.
     if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-        return Err(api_error(window, "GetWindowRect"));
+        return None;
     }
-    Ok(Rect::new(
+    Some(Rect::new(
         rect.left,
         rect.top,
         rect.right.saturating_sub(rect.left),
@@ -89,14 +108,26 @@ pub fn rect(window: &Window) -> Result<Rect> {
     ))
 }
 
+pub fn rect(window: &Window) -> Result<Rect> {
+    let _dpi = DpiGuard::enter()?;
+    let hwnd = ensure_window(window)?;
+    rect_raw(hwnd).ok_or_else(|| api_error(window, "GetWindowRect"))
+}
+
 pub fn is_minimized(window: &Window) -> Result<bool> {
-    Ok(unsafe { IsIconic(ensure_window(window)?) } != 0)
+    let hwnd = ensure_window(window)?;
+    // SAFETY: IsIconic takes the HWND by value and returns 0 for invalid handles.
+    Ok(unsafe { IsIconic(hwnd) } != 0)
 }
 pub fn is_maximized(window: &Window) -> Result<bool> {
-    Ok(unsafe { IsZoomed(ensure_window(window)?) } != 0)
+    let hwnd = ensure_window(window)?;
+    // SAFETY: IsZoomed takes the HWND by value and returns 0 for invalid handles.
+    Ok(unsafe { IsZoomed(hwnd) } != 0)
 }
 pub fn is_active(window: &Window) -> Result<bool> {
-    Ok(unsafe { GetForegroundWindow() } == ensure_window(window)?)
+    let hwnd = ensure_window(window)?;
+    // SAFETY: GetForegroundWindow has no arguments and only returns a handle value.
+    Ok(unsafe { GetForegroundWindow() } == hwnd)
 }
 
 fn wait_state(
@@ -106,6 +137,8 @@ fn wait_state(
 ) -> Result<()> {
     let start = Instant::now();
     loop {
+        // Honours both the Ctrl+Alt+F12 stop chord and the corner fail-safe
+        // on every poll, so the up-to-500 ms wait can be interrupted.
         check_failsafe(&window.settings)?;
         if done(ensure_window(window)?)? {
             return Ok(());
@@ -134,18 +167,23 @@ pub fn activate(window: &Window) -> Result<()> {
     if is_minimized(window)? {
         restore(window)?;
     }
+    // SAFETY: IsWindowVisible takes the HWND by value and returns 0 for invalid handles.
     if unsafe { IsWindowVisible(hwnd) } == 0 {
         show(window)?;
     }
+    // SAFETY: GetForegroundWindow has no arguments and only returns a handle value.
     if unsafe { GetForegroundWindow() } == hwnd {
         return Ok(());
     }
+    // SAFETY: SetForegroundWindow takes the HWND by value and fails cleanly
+    // (returning 0) for invalid handles or when activation is refused.
     if unsafe { SetForegroundWindow(hwnd) } == 0 {
         return Err(Error::PermissionDenied("SetForegroundWindow"));
     }
     // Cross-thread activation can be asynchronous; the return from
     // SetForegroundWindow alone is not evidence that keyboard focus arrived.
     match wait_state(window, "SetForegroundWindow", |hwnd| {
+        // SAFETY: GetForegroundWindow has no arguments and only returns a handle value.
         Ok(unsafe { GetForegroundWindow() } == hwnd)
     }) {
         Err(Error::Input(_)) => Err(Error::PermissionDenied("SetForegroundWindow")),
@@ -153,7 +191,10 @@ pub fn activate(window: &Window) -> Result<()> {
     }
 }
 fn request_show(window: &Window, state: i32) -> Result<()> {
-    if unsafe { ShowWindowAsync(ensure_window(window)?, state) } == 0 {
+    let hwnd = ensure_window(window)?;
+    // SAFETY: ShowWindowAsync takes the HWND and a SW_* constant by value; it
+    // posts the request and fails cleanly for invalid handles.
+    if unsafe { ShowWindowAsync(hwnd, state) } == 0 {
         return Err(api_error(window, "ShowWindowAsync"));
     }
     Ok(())
@@ -161,30 +202,35 @@ fn request_show(window: &Window, state: i32) -> Result<()> {
 
 pub fn maximize(window: &Window) -> Result<()> {
     request_show(window, SW_MAXIMIZE)?;
-    wait_state(
-        window,
-        "maximize",
-        |hwnd| Ok(unsafe { IsZoomed(hwnd) } != 0),
-    )
+    wait_state(window, "maximize", |hwnd| {
+        // SAFETY: IsZoomed takes the HWND by value and returns 0 for invalid handles.
+        Ok(unsafe { IsZoomed(hwnd) } != 0)
+    })
 }
 pub fn minimize(window: &Window) -> Result<()> {
     request_show(window, SW_MINIMIZE)?;
-    wait_state(
-        window,
-        "minimize",
-        |hwnd| Ok(unsafe { IsIconic(hwnd) } != 0),
-    )
+    wait_state(window, "minimize", |hwnd| {
+        // SAFETY: IsIconic takes the HWND by value and returns 0 for invalid handles.
+        Ok(unsafe { IsIconic(hwnd) } != 0)
+    })
 }
 pub fn restore(window: &Window) -> Result<()> {
     let was_minimized = is_minimized(window)?;
     request_show(window, SW_RESTORE)?;
     wait_state(window, "restore", |hwnd| {
+        // SAFETY: IsIconic takes the HWND by value and returns 0 for invalid handles.
+        let iconic = unsafe { IsIconic(hwnd) } != 0;
+        // SAFETY: IsZoomed takes the HWND by value and returns 0 for invalid handles.
+        let zoomed = unsafe { IsZoomed(hwnd) } != 0;
         // Unminimizing a previously maximized window restores maximization.
-        Ok(unsafe { IsIconic(hwnd) } == 0 && (was_minimized || unsafe { IsZoomed(hwnd) } == 0))
+        Ok(!iconic && (was_minimized || !zoomed))
     })
 }
 pub fn close(window: &Window) -> Result<()> {
-    if unsafe { PostMessageW(ensure_window(window)?, WM_CLOSE, 0, 0) } == 0 {
+    let hwnd = ensure_window(window)?;
+    // SAFETY: WM_CLOSE carries no pointer payload (wParam and lParam are 0),
+    // and PostMessageW fails cleanly for invalid handles.
+    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
         return Err(api_error(window, "PostMessageW(WM_CLOSE)"));
     }
     Ok(()) // A close request may be vetoed by the target application's save prompt.
@@ -192,12 +238,14 @@ pub fn close(window: &Window) -> Result<()> {
 pub fn hide(window: &Window) -> Result<()> {
     request_show(window, SW_HIDE)?;
     wait_state(window, "hide", |hwnd| {
+        // SAFETY: IsWindowVisible takes the HWND by value and returns 0 for invalid handles.
         Ok(unsafe { IsWindowVisible(hwnd) } == 0)
     })
 }
 pub fn show(window: &Window) -> Result<()> {
     request_show(window, SW_SHOW)?;
     wait_state(window, "show", |hwnd| {
+        // SAFETY: IsWindowVisible takes the HWND by value and returns 0 for invalid handles.
         Ok(unsafe { IsWindowVisible(hwnd) } != 0)
     })
 }
@@ -205,9 +253,12 @@ pub fn move_to(window: &Window, left: i32, top: i32) -> Result<()> {
     let _dpi = DpiGuard::enter()?;
     ensure_restored(window)?;
     let current = rect(window)?;
+    let hwnd = ensure_window(window)?;
+    // SAFETY: all arguments are plain values (HWND_TOP is a sentinel handle,
+    // ignored with SWP_NOZORDER); SetWindowPos fails cleanly for invalid handles.
     if unsafe {
         SetWindowPos(
-            ensure_window(window)?,
+            hwnd,
             HWND_TOP,
             left,
             top,
@@ -233,9 +284,12 @@ pub fn resize_to(window: &Window, width: i32, height: i32) -> Result<()> {
     let _dpi = DpiGuard::enter()?;
     ensure_restored(window)?;
     let current = rect(window)?;
+    let hwnd = ensure_window(window)?;
+    // SAFETY: all arguments are plain values (HWND_TOP is a sentinel handle,
+    // ignored with SWP_NOZORDER); SetWindowPos fails cleanly for invalid handles.
     if unsafe {
         SetWindowPos(
-            ensure_window(window)?,
+            hwnd,
             HWND_TOP,
             current.left,
             current.top,
@@ -257,7 +311,11 @@ pub fn resize_to(window: &Window, width: i32, height: i32) -> Result<()> {
     )
 }
 
+/// Safety check for every mutating window operation and each `wait_state`
+/// poll: the Ctrl+Alt+F12 emergency stop chord first (when `stop_key` is set,
+/// returning `Error::Stopped` like `AutoGui`), then the corner fail-safe.
 pub fn check_failsafe(settings: &WindowSettings) -> Result<()> {
+    crate::gui::check_stop_key(settings.stop_key)?;
     if settings.failsafe {
         let point = crate::dpi::cursor_position()?;
         if settings.failsafe_points.contains(&point) {
@@ -267,13 +325,23 @@ pub fn check_failsafe(settings: &WindowSettings) -> Result<()> {
     Ok(())
 }
 
+/// # Safety
+///
+/// Only called by `EnumWindows` from [`get_all_windows`], with `lparam`
+/// pointing at a live `Vec<Window>` exclusively borrowed for the call, and
+/// with a [`DpiGuard`] already held on this thread.
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: IsWindowVisible takes the HWND by value and returns 0 for invalid handles.
     if unsafe { IsWindowVisible(hwnd) } == 0 {
         return 1;
     }
+    // `from_hwnd` already validated the handle via GetWindowThreadProcessId and
+    // the caller holds the DPI guard, so use `rect_raw` instead of `rect`.
     match from_hwnd(hwnd) {
-        Ok(window) if rect(&window).is_ok_and(|rect| rect.width > 0 && rect.height > 0) => {
-            // The caller owns this vector for the synchronous EnumWindows call.
+        Ok(window) if rect_raw(hwnd).is_some_and(|rect| rect.width > 0 && rect.height > 0) => {
+            // SAFETY: `lparam` is the `&mut Vec<Window>` passed by
+            // `get_all_windows`, which stays alive and is not otherwise
+            // accessed for the duration of the synchronous EnumWindows call.
             unsafe { &mut *(lparam as *mut Vec<Window>) }.push(window);
         }
         _ => {}
@@ -283,6 +351,9 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
 pub fn get_all_windows() -> Result<Vec<Window>> {
     let _dpi = DpiGuard::enter()?;
     let mut windows = Vec::<Window>::new();
+    // SAFETY: `enum_proc` matches WNDENUMPROC, and the LPARAM is a pointer to
+    // `windows`, which outlives the synchronous EnumWindows call and is not
+    // touched by this function until EnumWindows returns.
     if unsafe { EnumWindows(Some(enum_proc), &mut windows as *mut _ as LPARAM) } == 0 {
         return Err(Error::Input(format!(
             "EnumWindows: {}",
@@ -292,6 +363,7 @@ pub fn get_all_windows() -> Result<Vec<Window>> {
     Ok(windows)
 }
 pub fn get_active_window() -> Result<Option<Window>> {
+    // SAFETY: GetForegroundWindow has no arguments and only returns a handle value.
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
         return Ok(None);
@@ -313,6 +385,8 @@ mod tests {
     struct OwnedWindow(HWND);
     impl Drop for OwnedWindow {
         fn drop(&mut self) {
+            // SAFETY: the handle was created by this test thread and is
+            // destroyed exactly once, here.
             unsafe {
                 DestroyWindow(self.0);
             }
@@ -325,6 +399,8 @@ mod tests {
         let _dpi = DpiGuard::enter().unwrap();
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         let title: Vec<u16> = "AutoGui hidden fixture\0".encode_utf16().collect();
+        // SAFETY: `class` and `title` are NUL-terminated UTF-16 buffers that
+        // outlive the call; null parent, menu, instance and param are allowed.
         let native = unsafe {
             CreateWindowExW(
                 0,
@@ -346,6 +422,9 @@ mod tests {
         let window = from_hwnd(native).unwrap();
         assert_eq!(window.title().unwrap(), "AutoGui hidden fixture");
         assert_eq!(window.box_rect().unwrap(), Rect::new(40, 50, 320, 200));
+        assert_eq!(rect_raw(native), Some(Rect::new(40, 50, 320, 200)));
+        // SAFETY: `native` is a live window owned by this thread and the
+        // one-element array is a NUL-terminated empty string.
         assert_ne!(unsafe { SetWindowTextW(native, [0u16].as_ptr()) }, 0);
         assert_eq!(window.title().unwrap(), "");
         let mut wrong_identity = window.clone();
@@ -354,5 +433,17 @@ mod tests {
         drop(owned);
         assert!(matches!(window.title(), Err(Error::WindowNotFound)));
         assert!(matches!(window.box_rect(), Err(Error::WindowNotFound)));
+        assert_eq!(rect_raw(native), None);
+    }
+
+    #[test]
+    fn check_failsafe_with_everything_disabled_is_ok() {
+        // Neither the keyboard nor the cursor is polled when both are off.
+        let settings = WindowSettings {
+            failsafe: false,
+            stop_key: false,
+            ..WindowSettings::default()
+        };
+        assert!(check_failsafe(&settings).is_ok());
     }
 }

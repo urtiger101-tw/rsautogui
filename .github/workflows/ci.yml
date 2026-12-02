@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       # The library without OS backends, as the Linux job tests it; --all-targets
-      # also lints examples and the control crate they pull in (dev-dependency).
+      # also lints the library examples and tests (the control crate is covered above).
       - name: Clippy (no default features)
         run: cargo clippy -p autogui --no-default-features --all-targets --locked -- -D warnings
 

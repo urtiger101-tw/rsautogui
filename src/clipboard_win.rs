@@ -1,5 +1,6 @@
 //! Windows clipboard access through `user32` / `kernel32` (SPEC §20).
 
+use std::ffi::c_void;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
@@ -53,33 +54,57 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// Holds a global memory block locked; unlocks it when dropped, on every path.
+struct GlobalLockGuard {
+    handle: *mut c_void,
+}
+
+impl GlobalLockGuard {
+    /// Locks `handle` and returns its base address together with the guard.
+    fn lock(handle: *mut c_void) -> Result<(Self, *const u16)> {
+        // SAFETY: handle is a global memory handle owned by the open clipboard;
+        // a null return is checked below and no pointer is used before that.
+        let locked = unsafe { GlobalLock(handle) };
+        if locked.is_null() {
+            return Err(step_error("GlobalLock"));
+        }
+        Ok((Self { handle }, locked.cast::<u16>()))
+    }
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: this guard locked `handle` in `lock`; the return value is not
+        // an error signal (zero also means the lock count reached zero).
+        unsafe {
+            GlobalUnlock(self.handle);
+        }
+    }
+}
+
 pub(crate) fn get_text() -> Result<Option<String>> {
-    // SAFETY: the format id is a documented constant; no handles are involved.
+    // Hold the clipboard before probing the format so another program cannot
+    // change it between the availability check and GetClipboardData.
+    let _guard = ClipboardGuard::open()?;
+    // SAFETY: the format id is a documented constant and the clipboard is open
+    // on this thread.
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
         return Ok(None);
     }
-    let _guard = ClipboardGuard::open()?;
     // SAFETY: the clipboard is open on this thread.
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
     if handle.is_null() {
         return Err(step_error("GetClipboardData"));
     }
-    // SAFETY: handle is a global memory handle owned by the clipboard.
-    let locked = unsafe { GlobalLock(handle) } as *const u16;
-    if locked.is_null() {
-        return Err(step_error("GlobalLock"));
-    }
-    // SAFETY: the block is locked and holds GlobalSize bytes; the slice is
-    // bounded by that size and decoding stops at the first NUL.
+    let (_lock, locked) = GlobalLockGuard::lock(handle)?;
+    // SAFETY: the block is locked (guarded by `_lock`) and holds GlobalSize
+    // bytes; the slice is bounded by that size and decoding stops at the
+    // first NUL.
     let text = unsafe {
         let capacity = GlobalSize(handle) / std::mem::size_of::<u16>();
         let slice = std::slice::from_raw_parts(locked, capacity);
         decode_utf16_until_nul(slice)
     };
-    // SAFETY: unlocks the block locked above; the return value is not an error signal.
-    unsafe {
-        GlobalUnlock(handle);
-    }
     Ok(Some(text))
 }
 

@@ -316,6 +316,8 @@ mod imp {
                 0
             }
             WM_TIMER => {
+                // SAFETY: `hwnd` is the overlay window this procedure is dispatched for,
+                // and the call is made on the owning thread.
                 let visible = unsafe { IsWindowVisible(hwnd) } != 0;
                 // The stop latch trips on its own thread; hide at once even
                 // when no tool call is running.

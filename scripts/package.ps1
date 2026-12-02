@@ -3,19 +3,19 @@
 param([string]$OutputDir, [switch]$SkipBuild, [switch]$Installer, [string]$IsccPath)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-function Read-CrateVersion([string]$Path) {
+# The version lives once in the root [workspace.package]; every member must inherit it.
+function Read-WorkspaceVersion([string]$Path) {
     $text = [IO.File]::ReadAllText($Path)
-    if ($text -match '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') { return $Matches[1] }
-    throw "Cannot read [package] version from $Path"
+    if ($text -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') { return $Matches[1] }
+    throw "Cannot read [workspace.package] version from $Path"
 }
-# Every workspace package must share one version; a mismatch is a packaging error.
-$version = Read-CrateVersion (Join-Path $repo 'Cargo.toml')
+$version = Read-WorkspaceVersion (Join-Path $repo 'Cargo.toml')
 $mismatch = @()
-foreach ($manifest in @('runtime', 'launcher', 'crates\protocol', 'crates\control')) {
-    $other = Read-CrateVersion (Join-Path $repo "$manifest\Cargo.toml")
-    if ($other -ne $version) { $mismatch += "$manifest\Cargo.toml=$other" }
+foreach ($manifest in @('Cargo.toml', 'runtime\Cargo.toml', 'launcher\Cargo.toml', 'crates\protocol\Cargo.toml', 'crates\control\Cargo.toml')) {
+    $text = [IO.File]::ReadAllText((Join-Path $repo $manifest))
+    if ($text -notmatch '(?m)^version\.workspace\s*=\s*true\s*$') { $mismatch += $manifest }
 }
-if ($mismatch.Count) { throw "Version mismatch: root Cargo.toml is $version but $($mismatch -join ', '). Bump all five Cargo.toml files together." }
+if ($mismatch.Count) { throw "These manifests do not inherit the workspace version ($version): $($mismatch -join ', '). Use 'version.workspace = true'." }
 function Find-Iscc {
     if ($IsccPath) {
         if (-not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) { throw "ISCC not found at -IsccPath: $IsccPath" }

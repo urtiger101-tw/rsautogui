@@ -27,6 +27,8 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn win_error(operation: &'static str) -> Error {
+    // SAFETY: GetLastError takes no arguments and only reads the calling thread's
+    // last-error slot; it has no preconditions.
     let code = unsafe { GetLastError() };
     if code == ERROR_ACCESS_DENIED {
         Error::PermissionDenied(operation)
@@ -49,6 +51,9 @@ struct Handle(HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a handle obtained from a successful Win32 open/create
+        // call and owned exclusively by this wrapper; Drop runs once, so it is
+        // closed exactly once.
         unsafe {
             CloseHandle(self.0);
         }
@@ -59,6 +64,8 @@ struct Desktop(HDESK);
 
 impl Drop for Desktop {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null HDESK from OpenInputDesktop/OpenDesktopW,
+        // owned only by this wrapper and closed once here.
         unsafe {
             CloseDesktop(self.0);
         }
@@ -67,6 +74,8 @@ impl Drop for Desktop {
 
 fn setting(action: u32) -> Result<i32> {
     let mut value = 0i32;
+    // SAFETY: the SPI_GET* actions used here write one 4-byte value through pvParam;
+    // `value` is a live, aligned, writable i32 that outlives the call.
     if unsafe { SystemParametersInfoW(action, 0, (&mut value as *mut i32).cast(), 0) } == 0 {
         return Err(win_error("SystemParametersInfoW(read screensaver)"));
     }
@@ -76,6 +85,8 @@ fn setting(action: u32) -> Result<i32> {
 fn set_enabled(enabled: bool) -> Result<()> {
     // fWinIni=0 changes only the current session value. It does not update the
     // user's profile, password requirement, timeout or screen-lock policy.
+    // SAFETY: SPI_SETSCREENSAVEACTIVE takes its value in uiParam and ignores pvParam,
+    // so passing a null pointer is valid; no memory is accessed.
     if unsafe { SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, u32::from(enabled), null_mut(), 0) }
         == 0
     {
@@ -101,12 +112,17 @@ struct Context {
 impl Context {
     fn new() -> Result<Self> {
         let mut raw_token = null_mut();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing, and
+        // `raw_token` is a live writable HANDLE slot that receives the new token.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
             return Err(win_error("OpenProcessToken"));
         }
         let token = Handle(raw_token);
         let mut statistics = TOKEN_STATISTICS::default();
         let mut length = 0;
+        // SAFETY: `token.0` is the valid TOKEN_QUERY handle opened above; the output
+        // buffer is `statistics`, a live TOKEN_STATISTICS whose exact size is passed as
+        // the length, and `length` is a live writable u32.
         if unsafe {
             GetTokenInformation(
                 token.0,
@@ -122,8 +138,11 @@ impl Context {
         // LUIDs can be reused after reboot. Include the logon timestamp so an
         // old recovery record cannot be applied to a subsequent Windows login.
         let mut session = null_mut();
+        // SAFETY: `AuthenticationId` is a valid LUID inside `statistics`, and `session`
+        // is a live writable out-pointer; on success the returned buffer is freed below.
         let status = unsafe { LsaGetLogonSessionData(&statistics.AuthenticationId, &mut session) };
         if status != 0 {
+            // SAFETY: pure status-code conversion on a plain integer; no pointers involved.
             let code = unsafe { LsaNtStatusToWinError(status) };
             return Err(Error::Io(std::io::Error::from_raw_os_error(code as i32)));
         }
@@ -132,7 +151,12 @@ impl Context {
                 "screensaver controls require an interactive user logon",
             ));
         }
+        // SAFETY: `session` was just filled in by a successful LsaGetLogonSessionData
+        // call and checked non-null, so it points to a valid SECURITY_LOGON_SESSION_DATA
+        // that is not freed until after this read.
         let logon_time = unsafe { (*session).LogonTime };
+        // SAFETY: `session` is the non-null buffer allocated by LsaGetLogonSessionData and
+        // is freed exactly once; it is not used after this point (LogonTime was copied).
         unsafe {
             LsaFreeReturnBuffer(session.cast());
         }
@@ -210,11 +234,15 @@ struct MutexGuard(Handle);
 
 impl MutexGuard {
     fn acquire(context: &Context, milliseconds: u32) -> Result<Option<Self>> {
+        // SAFETY: a null security-attributes pointer is allowed, and `mutex_name` is a
+        // NUL-terminated UTF-16 buffer (built by `wide`) that outlives the call.
         let raw = unsafe { CreateMutexW(null(), 0, context.mutex_name.as_ptr()) };
         if raw.is_null() {
             return Err(win_error("CreateMutexW"));
         }
         let handle = Handle(raw);
+        // SAFETY: `handle.0` is the non-null mutex handle created above and still owned
+        // by `handle`, so it is valid for the whole call.
         match unsafe { WaitForSingleObject(handle.0, milliseconds) } {
             WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self(handle))),
             WAIT_TIMEOUT => Ok(None),
@@ -225,6 +253,8 @@ impl MutexGuard {
 
 impl Drop for MutexGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.0.0` is a valid mutex handle held by this guard. If the calling
+        // thread does not own it the call merely fails, which is ignored here.
         unsafe {
             ReleaseMutex(self.0.0);
         }
@@ -234,6 +264,8 @@ impl Drop for MutexGuard {
 fn resume_event(context: &Context) -> Result<Handle> {
     // Consume a resume signal when the sole pause owner observes it. Do not
     // reset at startup: that would discard a concurrent resume request.
+    // SAFETY: null security attributes are allowed, and `event_name` is a
+    // NUL-terminated UTF-16 buffer owned by `context` that outlives the call.
     let raw = unsafe { CreateEventW(null(), 0, 0, context.event_name.as_ptr()) };
     if raw.is_null() {
         return Err(win_error("CreateEventW"));
@@ -259,9 +291,12 @@ struct ConsoleGuard(bool);
 impl ConsoleGuard {
     fn install() -> Result<Self> {
         INTERRUPTED.store(false, Ordering::SeqCst);
+        // SAFETY: `console_handler` is a `'static` function with the PHANDLER_ROUTINE
+        // signature that only touches an atomic, so it is sound to call on any thread.
         if unsafe { SetConsoleCtrlHandler(Some(console_handler), 1) } != 0 {
             return Ok(Self(true));
         }
+        // SAFETY: GetLastError has no preconditions; it reads this thread's error slot.
         if unsafe { GetLastError() } == ERROR_INVALID_HANDLE {
             // A detached process has no console; timer and resume still work.
             return Ok(Self(false));
@@ -273,6 +308,8 @@ impl ConsoleGuard {
 impl Drop for ConsoleGuard {
     fn drop(&mut self) {
         if self.0 {
+            // SAFETY: removes the same `'static` handler registered in `install` (this
+            // guard is only `true` when that registration succeeded).
             unsafe {
                 SetConsoleCtrlHandler(Some(console_handler), 0);
             }
@@ -291,6 +328,8 @@ impl DisplayGuard {
     fn acquire() -> Result<Self> {
         // This only holds the display awake. Screensaver suppression still
         // requires SPI_SETSCREENSAVEACTIVE; neither operation unlocks Windows.
+        // SAFETY: takes only flag constants and no pointers; it affects the calling
+        // thread's execution state, which this guard restores on drop.
         let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
         if previous == 0 {
             return Err(win_error("SetThreadExecutionState(display awake)"));
@@ -301,6 +340,8 @@ impl DisplayGuard {
 
 impl Drop for DisplayGuard {
     fn drop(&mut self) {
+        // SAFETY: flags-only call restoring the previous state saved by `acquire`; it
+        // takes no pointers, so it cannot violate memory safety.
         unsafe {
             SetThreadExecutionState(self.0 | ES_CONTINUOUS);
         }
@@ -384,6 +425,8 @@ fn pause(seconds: u64, managed: bool) -> Result<()> {
     std::io::stdout().flush()?;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(seconds) && !INTERRUPTED.load(Ordering::SeqCst) {
+        // SAFETY: `event.0` is the valid event handle owned by `event`, which stays
+        // alive for the whole loop.
         match unsafe { WaitForSingleObject(event.0, 100) } {
             WAIT_OBJECT_0 => break,
             WAIT_TIMEOUT => {}
@@ -405,6 +448,8 @@ fn resume() -> Result<()> {
     // Keep the signal alive while waiting for the owner. Creating an event is
     // safe even if the pause is just starting, so a resume request is not lost.
     let event = resume_event(&context)?;
+    // SAFETY: `event.0` is the valid event handle created by `resume_event` and owned
+    // by `event`.
     if unsafe { SetEvent(event.0) } == 0 {
         return Err(win_error("SetEvent"));
     }
@@ -427,6 +472,8 @@ fn resume() -> Result<()> {
 }
 
 pub(crate) fn input_desktop() -> Result<String> {
+    // SAFETY: takes only flag values and no pointers; a non-null result is owned by the
+    // `Desktop` wrapper created below.
     let raw = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if raw.is_null() {
         return Err(win_error("OpenInputDesktop(read)"));
@@ -434,6 +481,9 @@ pub(crate) fn input_desktop() -> Result<String> {
     let desktop = Desktop(raw);
     let mut name = [0u16; 256];
     let mut needed = 0;
+    // SAFETY: `desktop.0` is the valid HDESK opened above with DESKTOP_READOBJECTS; the
+    // output pointer is `name`, a live 256-element u16 array whose byte size is passed as
+    // the length, and `needed` is a live writable u32.
     if unsafe {
         GetUserObjectInformationW(
             desktop.0,
@@ -456,7 +506,9 @@ fn print_desktop() {
         text::desktop(zh(), &input_desktop().map_err(|e| e.to_string()))
     );
     let mut point = POINT::default();
+    // SAFETY: `point` is a live, writable POINT for the duration of the call.
     if unsafe { GetCursorPos(&mut point) } == 0 {
+        // SAFETY: GetLastError has no preconditions; it reads this thread's error slot.
         println!("{}", text::cursor(zh(), Some(unsafe { GetLastError() })));
     } else {
         println!("{}", text::cursor(zh(), None));
@@ -497,6 +549,9 @@ fn status() -> Result<()> {
 }
 
 unsafe extern "system" fn collect_windows(hwnd: HWND, data: LPARAM) -> i32 {
+    // SAFETY: `data` is the `&mut Vec<HWND>` that `stop` passed to EnumDesktopWindows;
+    // it is exclusive for the call and valid while the callback runs synchronously on
+    // the enumerating thread.
     let windows = unsafe { &mut *(data as *mut Vec<HWND>) };
     windows.push(hwnd);
     1
@@ -504,9 +559,13 @@ unsafe extern "system" fn collect_windows(hwnd: HWND, data: LPARAM) -> i32 {
 
 fn saver_process(hwnd: HWND) -> Result<Option<(u32, Handle)>> {
     let mut pid = 0;
+    // SAFETY: `pid` is a live writable u32; an invalid or stale `hwnd` makes the call
+    // return 0 rather than cause undefined behavior.
     if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 {
         return Ok(None);
     }
+    // SAFETY: takes only plain values and no pointers; a non-null result is owned by the
+    // `Handle` wrapper created below.
     let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if raw.is_null() {
         return Err(win_error("OpenProcess(screen saver identity)"));
@@ -514,6 +573,9 @@ fn saver_process(hwnd: HWND) -> Result<Option<(u32, Handle)>> {
     let process = Handle(raw);
     let mut image = vec![0u16; 32_768];
     let mut length = image.len() as u32;
+    // SAFETY: `process.0` is the valid handle opened above with query rights; `image` is
+    // a live buffer of `length` u16 elements (its true size) and `length` is a live
+    // writable u32 updated with the characters written.
     if unsafe { QueryFullProcessImageNameW(process.0, 0, image.as_mut_ptr(), &mut length) } == 0 {
         return Err(win_error("QueryFullProcessImageNameW"));
     }
@@ -531,6 +593,8 @@ fn stop() -> Result<()> {
         return Ok(());
     }
     let name = wide("Screen-saver");
+    // SAFETY: `name` is a NUL-terminated UTF-16 buffer that outlives the call; the other
+    // arguments are plain flags.
     let raw = unsafe {
         OpenDesktopW(
             name.as_ptr(),
@@ -546,6 +610,9 @@ fn stop() -> Result<()> {
     }
     let desktop = Desktop(raw);
     let mut windows = Vec::<HWND>::new();
+    // SAFETY: `desktop.0` is the valid HDESK opened above; `collect_windows` matches the
+    // WNDENUMPROC signature, and the LPARAM is a pointer to `windows`, which is live and
+    // not otherwise accessed until the synchronous enumeration returns.
     if unsafe {
         EnumDesktopWindows(
             desktop.0,
@@ -562,6 +629,8 @@ fn stop() -> Result<()> {
         match saver_process(hwnd) {
             Ok(Some((pid, _process))) => {
                 let mut current_pid = 0;
+                // SAFETY: `current_pid` is a live writable u32; a stale `hwnd` just makes
+                // the call fail and return 0.
                 if unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) } == 0
                     || current_pid != pid
                 {
@@ -569,6 +638,8 @@ fn stop() -> Result<()> {
                 }
                 // Only .scr windows on the dedicated saver desktop. Never
                 // close foreground/default-desktop applications or kill a process.
+                // SAFETY: WM_CLOSE carries no pointer payload (wparam/lparam are 0), so it
+                // is safe to post to any window handle; a stale handle only fails.
                 if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
                     return Err(win_error("PostMessageW(screen saver WM_CLOSE)"));
                 }

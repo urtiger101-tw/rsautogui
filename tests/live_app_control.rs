@@ -36,6 +36,8 @@ fn wide(text: &str) -> Vec<u16> {
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 impl DpiScope {
     fn set(context: DPI_AWARENESS_CONTEXT) -> Self {
+        // SAFETY: Test fixture: the call takes a documented DPI context constant and only affects the calling thread. The previous
+        // context is checked to be non-null and restored on drop.
         let old = unsafe { SetThreadDpiAwarenessContext(context) };
         assert!(!old.is_null());
         Self(old)
@@ -43,6 +45,8 @@ impl DpiScope {
 }
 impl Drop for DpiScope {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the context returned by SetThreadDpiAwarenessContext on this same thread (the guard is dropped
+        // where it was created), so restoring it is valid.
         unsafe {
             SetThreadDpiAwarenessContext(self.0);
         }
@@ -61,19 +65,28 @@ unsafe extern "system" fn procedure(
             return 0;
         }
         WM_NCCREATE => {
+            // SAFETY: For WM_NCCREATE, `lparam` is documented to point to a valid CREATESTRUCTW that lives for the duration of the
+            // message dispatch, so the reference does not outlive it.
             let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
+            // SAFETY: `hwnd` is the window currently receiving WM_NCCREATE on its own thread; `lpCreateParams` is the counter pointer
+            // supplied to CreateWindowExW, stored as an opaque integer.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
             }
         }
         WM_COMMAND if wparam & 0xffff == 100 && (wparam >> 16) & 0xffff == 0 => {
+            // SAFETY: `hwnd` is the window being dispatched on its thread; the GWLP_USERDATA slot holds the counter pointer stored in
+            // WM_NCCREATE (or null, which is checked just below).
             let counter = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AtomicUsize;
             if !counter.is_null() {
+                // SAFETY: `counter` is non-null (checked above) and points to the AtomicUsize inside the fixture's Arc, which is kept
+                // alive until after the window is destroyed; only a shared reference is formed and AtomicUsize is Sync.
                 unsafe { &*counter }.fetch_add(1, Ordering::SeqCst);
             }
             return 0;
         }
         WM_CLOSE => {
+            // SAFETY: `hwnd` is the window being dispatched on its own thread, so destroying it from its window procedure is valid.
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -82,12 +95,15 @@ unsafe extern "system" fn procedure(
         WM_COMMAND if wparam & 0xffff == 102 => {
             // The fixture owns this application shortcut; bare classic EDIT
             // controls do not supply Ctrl+A without application support.
+            // SAFETY: `hwnd` is the window being dispatched; GetDlgItem returns the edit control child (or null, which
+            // SendMessageW tolerates), and EM_SETSEL takes plain integer arguments with no pointers.
             unsafe {
                 SendMessageW(GetDlgItem(hwnd, 101), EM_SETSEL, 0, -1);
             }
             return 0;
         }
         WM_DESTROY => {
+            // SAFETY: PostQuitMessage takes only an exit code and posts to the current thread's queue, which is this window thread's.
             unsafe {
                 PostQuitMessage(0);
             }
@@ -95,6 +111,8 @@ unsafe extern "system" fn procedure(
         }
         _ => {}
     }
+    // SAFETY: Forwarding the exact arguments received by this window procedure to the default procedure is the documented
+    // contract for unhandled messages.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
@@ -115,6 +133,7 @@ struct Fixture {
 
 impl Fixture {
     fn open(title: &str, previous_pointer: Point) -> Self {
+        // SAFETY: GetForegroundWindow takes no arguments and returns a handle value that is only stored as an integer.
         let previous_foreground = unsafe { GetForegroundWindow() } as isize;
         let title = title.to_string();
         let clicks = Arc::new(AtomicUsize::new(0));
@@ -123,16 +142,22 @@ impl Fixture {
         let thread = std::thread::spawn(move || {
             let _dpi = DpiScope::set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let class_name = wide(&title);
+            // SAFETY: A null module name asks for the current executable's module handle; no pointer is dereferenced.
             let module = unsafe { GetModuleHandleW(std::ptr::null()) };
             let class = WNDCLASSW {
                 lpfnWndProc: Some(procedure),
                 hInstance: module,
                 lpszClassName: class_name.as_ptr(),
                 hbrBackground: (COLOR_WINDOW + 1) as _,
+                // SAFETY: A null instance with the predefined IDC_ARROW resource id is the documented way to load the standard cursor.
                 hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
                 ..Default::default()
             };
+            // SAFETY: `class` is a fully initialised WNDCLASSW; `class_name` is a NUL-terminated UTF-16 buffer that outlives the call
+            // and `procedure` is a valid `extern "system"` window procedure.
             assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+            // SAFETY: Window creation runs on this dedicated window thread that also pumps its messages; `class_name` and the
+            // other wide strings are NUL-terminated buffers alive for the call, and the class was registered just above.
             let hwnd = unsafe {
                 CreateWindowExW(
                     0,
@@ -150,6 +175,8 @@ impl Fixture {
                 )
             };
             assert!(!hwnd.is_null());
+            // SAFETY: Child BUTTON creation with `hwnd` as the live parent created above on this thread; the class and title buffers
+            // are NUL-terminated and outlive the call.
             let button = unsafe {
                 CreateWindowExW(
                     0,
@@ -166,6 +193,8 @@ impl Fixture {
                     std::ptr::null(),
                 )
             };
+            // SAFETY: Child EDIT creation with `hwnd` as the live parent created above on this thread; the class and title buffers
+            // are NUL-terminated and outlive the call.
             let edit = unsafe {
                 CreateWindowExW(
                     WS_EX_CLIENTEDGE,
@@ -192,6 +221,8 @@ impl Fixture {
                 key: u16::from(b'A'),
                 cmd: 102,
             });
+            // SAFETY: `shortcut.0` is an initialised ACCEL and the count of 1 matches the single entry passed; the table is
+            // destroyed after the message loop.
             let accelerator = unsafe { CreateAcceleratorTableW(&shortcut.0, 1) };
             assert!(
                 !accelerator.is_null(),
@@ -199,6 +230,8 @@ impl Fixture {
                 std::io::Error::last_os_error()
             );
             for control in [button, edit] {
+                // SAFETY: `control` is a live child window created above on this thread; WM_SETFONT passes a stock font handle and
+                // a redraw flag, with no borrowed pointers.
                 unsafe {
                     SendMessageW(
                         control,
@@ -209,6 +242,7 @@ impl Fixture {
                     UpdateWindow(control);
                 }
             }
+            // SAFETY: `hwnd` is the live window created on this thread.
             unsafe {
                 UpdateWindow(hwnd);
             }
@@ -220,18 +254,25 @@ impl Fixture {
                 })
                 .unwrap();
             let mut message = MSG::default();
+            // SAFETY: `message` is a valid MSG on the stack, a null window handle retrieves messages for this thread, and the loop
+            // runs on the thread that created the windows.
             while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
                 if message.message == WM_CHAR && message.hwnd == edit {
                     EDIT_CHAR_EVENTS.fetch_add(1, Ordering::SeqCst);
                 }
+                // SAFETY: `accelerator` is the live table created above, `hwnd` the live window, and `message` a valid MSG; all are used
+                // on the creating thread.
                 if unsafe { TranslateAcceleratorW(hwnd, accelerator, &message) } != 0 {
                     continue;
                 }
+                // SAFETY: `message` was filled by GetMessageW and is a valid MSG used on the thread that owns the message queue.
                 unsafe {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
             }
+            // SAFETY: `accelerator` is the table created above, destroyed once after the loop ends; `class_name` is the same
+            // NUL-terminated buffer used to register the class and `module` the module handle it was registered with.
             unsafe {
                 DestroyAcceleratorTable(accelerator);
                 UnregisterClassW(class_name.as_ptr(), module);
@@ -251,6 +292,8 @@ impl Fixture {
 
     fn restore_desktop(&self) {
         let _dpi = DpiScope::set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // SAFETY: All calls use the fixture's live window handle (with a DPI-aware thread scope) and valid local POINT/RECT
+        // out-parameters that outlive each call.
         unsafe {
             // Do not steal focus back if the user has switched to another app.
             if GetForegroundWindow() == self.handles.window as HWND {
@@ -273,6 +316,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.restore_desktop();
+        // SAFETY: IsWindow validates the handle first, so PostMessageW only targets a live window; WM_CLOSE carries no pointers.
         unsafe {
             if IsWindow(self.handles.window as HWND) != 0 {
                 PostMessageW(self.handles.window as HWND, WM_CLOSE, 0, 0);
@@ -287,6 +331,7 @@ impl Drop for Fixture {
 fn native_rect(hwnd: isize) -> Rect {
     let _dpi = DpiScope::set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid, writable RECT on the stack that outlives the call; an invalid HWND merely fails the assert.
     assert_ne!(unsafe { GetWindowRect(hwnd as HWND, &mut rect) }, 0);
     Rect::new(
         rect.left,
@@ -296,8 +341,10 @@ fn native_rect(hwnd: isize) -> Rect {
     )
 }
 fn native_text(hwnd: isize) -> String {
+    // SAFETY: GetWindowTextLengthW takes only a window handle and returns a length; an invalid handle yields 0.
     let len = unsafe { GetWindowTextLengthW(hwnd as HWND) };
     let mut buffer = vec![0u16; len as usize + 1];
+    // SAFETY: `buffer` holds `len + 1` u16 elements and its exact length is passed, so the write stays in bounds.
     let read = unsafe { GetWindowTextW(hwnd as HWND, buffer.as_mut_ptr(), buffer.len() as i32) };
     String::from_utf16_lossy(&buffer[..read as usize])
 }
@@ -490,11 +537,13 @@ fn recognizes_and_controls_own_native_app() {
         assert_eq!(native_rect(fixture.handles.window).width, 680);
         client.tool("window_control", json!({"target":target,"action":"hide"}));
         assert_eq!(
+            // SAFETY: IsWindowVisible only reads state of the fixture's window handle, which is valid for the test's duration.
             unsafe { IsWindowVisible(fixture.handles.window as HWND) },
             0
         );
         client.tool("window_control", json!({"target":target,"action":"show"}));
         assert_ne!(
+            // SAFETY: IsWindowVisible only reads state of the fixture's window handle, which is valid for the test's duration.
             unsafe { IsWindowVisible(fixture.handles.window as HWND) },
             0
         );
@@ -563,6 +612,8 @@ fn recognizes_and_controls_own_native_app() {
         );
         let captured = client.tool("capture", json!({"target":target}));
         let original_label = native_text(fixture.handles.button);
+        // SAFETY: `wide(..)` yields a NUL-terminated buffer that lives until the end of the statement, and the handle is the
+        // fixture's live button.
         unsafe {
             SetWindowTextW(
                 fixture.handles.button as HWND,
@@ -572,6 +623,8 @@ fn recognizes_and_controls_own_native_app() {
         }
         assert_eq!(client.raw_tool("click_at", json!({"target":target,"capture_id":captured["capture_id"],"x":button.x-bounds.left,"y":button.y-bounds.top}))["isError"], true);
         assert_eq!(fixture.clicks.load(Ordering::SeqCst), before + 1);
+        // SAFETY: `wide(..)` yields a NUL-terminated buffer that lives until the end of the statement, and the handle is the
+        // fixture's live button.
         unsafe {
             SetWindowTextW(
                 fixture.handles.button as HWND,
@@ -635,6 +688,7 @@ fn recognizes_and_controls_own_native_app() {
             (Some(i64::from(drag_end.x)), Some(i64::from(drag_end.y)))
         );
         assert_eq!(
+            // SAFETY: GetAsyncKeyState takes a virtual-key code by value and reads global key state; no pointers.
             unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } as u16 & 0x8000,
             0,
             "drag left the button pressed"
@@ -766,11 +820,15 @@ fn recognizes_and_controls_own_native_app() {
             .unwrap();
     }
     // A cleared title must not be replaced by a stale cached title.
+    // SAFETY: `wide("")` yields a NUL-terminated buffer that lives until the end of the statement, and the handle is the
+    // fixture's live window.
     unsafe {
         SetWindowTextW(fixture.handles.window as HWND, wide("").as_ptr());
     }
     assert_eq!(window.title().unwrap(), "");
     assert_ne!(
+        // SAFETY: Plain FFI query/compare of DPI contexts on the test thread; both arguments are valid context values and no
+        // pointers are involved.
         unsafe {
             AreDpiAwarenessContextsEqual(
                 GetThreadDpiAwarenessContext(),
@@ -796,6 +854,7 @@ fn recognizes_and_controls_own_native_app() {
     // Destroying the legacy EDIT after a long Unicode run can finish later than
     // short click receipts; WM_CLOSE is explicitly an asynchronous request.
     let closing = Instant::now();
+    // SAFETY: IsWindow takes only a handle value and safely reports whether it still identifies a window.
     while unsafe { IsWindow(fixture.handles.window as HWND) } != 0 {
         assert!(
             closing.elapsed() < Duration::from_secs(30),
@@ -916,6 +975,7 @@ fn controls_own_app_on_selected_display() {
     {
         let _dpi = DpiScope::set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let point = gui.position().unwrap();
+        // SAFETY: WindowFromPoint takes a POINT by value and returns a handle that is only compared, not dereferenced.
         let hit = unsafe {
             WindowFromPoint(windows_sys::Win32::Foundation::POINT {
                 x: point.x,
@@ -1044,6 +1104,8 @@ fn controls_own_app_on_selected_display() {
         json!({"target":target,"action":"inspect"}),
     );
     assert_ne!(
+        // SAFETY: Plain FFI query/compare of DPI contexts on the test thread; both arguments are valid context values and no
+        // pointers are involved.
         unsafe {
             AreDpiAwarenessContextsEqual(
                 GetThreadDpiAwarenessContext(),

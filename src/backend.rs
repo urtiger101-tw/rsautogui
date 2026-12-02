@@ -290,9 +290,7 @@ impl Backend for OsBackend {
             monitor.capture_image()
         }
         .map_err(|error| Error::Screenshot(error.to_string()))?;
-        let (width, height) = (image.width(), image.height());
-        let rgb = image::DynamicImage::ImageRgba8(image).to_rgb8();
-        Screenshot::new(width, height, rgb.into_raw())
+        crate::display::rgba_into_screenshot(image)
     }
 }
 
