@@ -225,7 +225,7 @@ $control = '.\target\release\autogui-control.exe'
 & $control click "目標視窗標題" button.png 0.95 5
 ```
 
-`capture`、`locate`、`click`、`type` 會啟用目標視窗；`click` 與 `type` 會送出真實輸入。需要 Windows，以及已解除鎖定的互動桌面。螢幕保護程式或鎖定桌面造成的游標存取拒絕，會以結束碼 `5`（`PermissionDenied`）回報。`examples/app_control` 仍保留為相容的 shim，新腳本請直接使用 `autogui-control.exe`。
+`capture`、`locate`、`click`、`type` 會啟用目標視窗；`click` 與 `type` 會送出真實輸入。需要 Windows，以及已解除鎖定的互動桌面。螢幕保護程式或鎖定桌面造成的游標存取拒絕，會以結束碼 `5`（`PermissionDenied`）回報。`cargo run -p autogui-control-core --example app_control` 仍保留為相容的 shim（範例已移至 `crates/control/examples/`），新腳本請直接使用 `autogui-control.exe`。
 
 ## 螢幕保護程式
 

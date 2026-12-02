@@ -23,6 +23,8 @@ fn notepads() -> HashSet<isize> {
     let mut found = HashSet::new();
     let mut after = std::ptr::null_mut();
     loop {
+        // SAFETY: FindWindowExW is passed null parent/after-or-previous handles and a NUL-terminated UTF-16 class buffer
+        // (`class`, from `wide`) that outlives the call; a null class-title pointer is allowed.
         let hwnd = unsafe {
             FindWindowExW(
                 std::ptr::null_mut(),

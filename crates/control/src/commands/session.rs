@@ -209,6 +209,9 @@ mod native {
     fn session_info(session: u32) -> (Option<&'static str>, Option<bool>) {
         let mut buffer: windows_sys::core::PWSTR = std::ptr::null_mut();
         let mut bytes = 0;
+        // SAFETY: WTS_CURRENT_SERVER_HANDLE is the documented local-server pseudo-handle;
+        // `buffer` and `bytes` are live writable out-slots. On success the system-allocated
+        // buffer is freed with WTSFreeMemory below.
         let ok = unsafe {
             WTSQuerySessionInformationW(
                 WTS_CURRENT_SERVER_HANDLE,
@@ -222,8 +225,12 @@ mod native {
             return (None, None);
         }
         let result = if bytes as usize >= size_of::<WTSINFOEXW>() {
+            // SAFETY: `buffer` is non-null and the system reported `bytes` >= size_of::<WTSINFOEXW>(),
+            // so it holds a full WTSINFOEXW; it is not freed until after the last read below.
             let info = unsafe { &*(buffer as *const WTSINFOEXW) };
             if info.Level == 1 {
+                // SAFETY: the `Level == 1` check above makes WTSInfoExLevel1 the active
+                // union variant.
                 let level = unsafe { info.Data.WTSInfoExLevel1 };
                 let locked = match level.SessionFlags as u32 {
                     WTS_SESSIONSTATE_LOCK => Some(true),
@@ -237,6 +244,8 @@ mod native {
         } else {
             (None, None)
         };
+        // SAFETY: `buffer` is the non-null allocation returned by
+        // WTSQuerySessionInformationW, freed exactly once; `result` holds only copied values.
         unsafe { WTSFreeMemory(buffer.cast()) };
         result
     }
@@ -267,8 +276,10 @@ mod native {
 
     pub(super) fn gather() -> Result<Facts> {
         let mut session = 0;
+        // SAFETY: `session` is a live writable u32 out-slot for the current process id.
         let session_id = (unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0)
             .then_some(session);
+        // SAFETY: takes no arguments and only reads the active console session id.
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         let (connect_state, locked) = session_id.map(session_info).unwrap_or((None, None));
         let mut point = POINT::default();
@@ -277,10 +288,12 @@ mod native {
         Ok(Facts {
             session_id,
             console_session_id: (console != u32::MAX).then_some(console),
+            // SAFETY: GetSystemMetrics takes a plain integer index and no pointers.
             remote: unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0,
             connect_state,
             locked,
             input_desktop: super::super::screensaver::input_desktop().map_err(|e| e.to_string()),
+            // SAFETY: `point` is a live, writable POINT for the duration of the call.
             cursor: unsafe { GetCursorPos(&mut point) } != 0,
             displays: displays
                 .map(|all| {

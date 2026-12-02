@@ -206,6 +206,10 @@ fn root_window_at(point: Point) -> Option<isize> {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    // SAFETY: all calls are plain Win32 queries on the calling thread: WindowFromPoint
+    // takes a POINT by value, GetAncestor is only called with a non-null HWND, and the
+    // thread DPI context is restored (when one was returned) before leaving the block, so
+    // no pointers escape and no state outlives the call.
     unsafe {
         // Physical pixels for this call only, like the library's DpiGuard.
         let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

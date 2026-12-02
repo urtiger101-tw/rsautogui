@@ -10,16 +10,14 @@ pub(crate) struct WindowSettings {
     pub(crate) pause: Duration,
     pub(crate) failsafe: bool,
     pub(crate) failsafe_points: Vec<Point>,
+    /// Mirrors `Settings::stop_key`: abort with `Error::Stopped` while
+    /// Ctrl+Alt+F12 is held (SPEC section 19).
+    pub(crate) stop_key: bool,
 }
 
 impl Default for WindowSettings {
     fn default() -> Self {
-        let settings = Settings::default();
-        Self {
-            pause: settings.pause,
-            failsafe: settings.failsafe,
-            failsafe_points: settings.failsafe_points,
-        }
+        Self::from(&Settings::default())
     }
 }
 
@@ -29,6 +27,7 @@ impl From<&Settings> for WindowSettings {
             pause: settings.pause,
             failsafe: settings.failsafe,
             failsafe_points: settings.failsafe_points.clone(),
+            stop_key: settings.stop_key,
         }
     }
 }
@@ -326,7 +325,8 @@ mod platform {
     pub fn resize_to(_: &Window, _: i32, _: i32) -> Result<()> {
         Err(Error::UnsupportedPlatform)
     }
-    pub fn check_failsafe(_: &WindowSettings) -> Result<()> {
+    pub fn check_failsafe(settings: &WindowSettings) -> Result<()> {
+        crate::gui::check_stop_key(settings.stop_key)?;
         Err(Error::UnsupportedPlatform)
     }
     pub fn get_all_windows() -> Result<Vec<Window>> {
@@ -350,5 +350,50 @@ mod tests {
             get_all_windows().unwrap_err(),
             Error::UnsupportedPlatform
         ));
+    }
+
+    #[test]
+    fn window_settings_default_enables_stop_key() {
+        let defaults = WindowSettings::default();
+        let settings = Settings::default();
+        assert!(defaults.stop_key);
+        assert_eq!(defaults.stop_key, settings.stop_key);
+        assert_eq!(defaults.failsafe, settings.failsafe);
+        assert_eq!(defaults.pause, settings.pause);
+        assert_eq!(defaults.failsafe_points, settings.failsafe_points);
+    }
+
+    #[test]
+    fn window_settings_carry_stop_key_from_settings() {
+        let mut settings = Settings::for_screen(100, 50);
+        settings.stop_key = false;
+        settings.failsafe = false;
+        settings.pause = Duration::from_millis(7);
+        let window_settings = WindowSettings::from(&settings);
+        assert!(!window_settings.stop_key);
+        assert!(!window_settings.failsafe);
+        assert_eq!(window_settings.pause, Duration::from_millis(7));
+        assert_eq!(window_settings.failsafe_points, settings.failsafe_points);
+
+        settings.stop_key = true;
+        assert!(WindowSettings::from(&settings).stop_key);
+    }
+
+    #[test]
+    fn with_settings_refreshes_stop_key() {
+        let mut window = Window {
+            hwnd: 0,
+            #[cfg(windows)]
+            process_id: 0,
+            #[cfg(windows)]
+            thread_id: 0,
+            settings: WindowSettings::default(),
+        };
+        let settings = Settings {
+            stop_key: false,
+            ..Settings::default()
+        };
+        window.with_settings(&settings);
+        assert!(!window.settings.stop_key);
     }
 }

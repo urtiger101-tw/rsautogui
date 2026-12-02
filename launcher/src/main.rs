@@ -34,6 +34,7 @@ pub fn runtime_path() -> std::path::PathBuf {
 
 #[cfg(windows)]
 fn ui_language() -> Option<u16> {
+    // SAFETY: GetUserDefaultUILanguage takes no arguments and has no preconditions.
     Some(unsafe { ::windows_sys::Win32::Globalization::GetUserDefaultUILanguage() })
 }
 #[cfg(not(windows))]
@@ -118,6 +119,8 @@ fn run_mcp() -> i32 {
 
 fn run_runtime(lang: Lang, no_color: bool) -> i32 {
     // Single-threaded here; the runtime reads these from the environment.
+    // SAFETY: no other thread exists yet that could read or write the environment
+    // concurrently, which is the precondition of `set_var`.
     unsafe {
         std::env::set_var("AUTOGUI_LANG", if lang == Lang::Zh { "zh" } else { "en" });
         if no_color {

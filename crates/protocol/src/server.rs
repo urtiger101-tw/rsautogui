@@ -48,16 +48,27 @@ const INSTRUCTIONS: &str = "Windows desktop control. List windows (or window_wai
 #[derive(Default)]
 struct Interrupts {
     closed: AtomicBool,
-    pending: Mutex<HashMap<String, bool>>,
+    /// Per-request cancellation flags. `handle` clones one `Arc` out under the
+    /// lock, so cancellation polls afterwards never touch the map.
+    pending: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Interrupts {
     fn cancel(&self, id: &Value) {
-        if let Ok(mut pending) = self.pending.lock()
-            && let Some(cancelled) = pending.get_mut(&id.to_string())
+        if let Ok(pending) = self.pending.lock()
+            && let Some(cancelled) = pending.get(&id.to_string())
         {
-            *cancelled = true;
+            cancelled.store(true, Ordering::Relaxed);
         }
+    }
+    /// The flag of a registered request (`None` for unknown ids), or an error
+    /// when the state is unavailable.
+    fn flag(&self, key: &str) -> Result<Option<Arc<AtomicBool>>> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| Error::other("cancellation state unavailable"))?;
+        Ok(pending.get(key).cloned())
     }
     fn finish(&self, key: &str) {
         if let Ok(mut pending) = self.pending.lock() {
@@ -340,12 +351,15 @@ fn read_message(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
 /// The `check` passed to the handler for one request: fails with a typed
 /// [`cancellation`] once the client cancelled this request, or once stdin
 /// reached EOF and the tool is not read-only (`readOnlyHint` in tools.json).
-fn request_check(interrupts: &Interrupts, key: &str, read_only: bool) -> Result<()> {
-    let pending = interrupts
-        .pending
-        .lock()
-        .map_err(|_| Error::other("cancellation state unavailable"))?;
-    if pending.get(key).copied().unwrap_or(false) {
+fn request_check(
+    interrupts: &Interrupts,
+    flag: &Result<Option<Arc<AtomicBool>>>,
+    read_only: bool,
+) -> Result<()> {
+    let Ok(flag) = flag else {
+        return Err(Error::other("cancellation state unavailable"));
+    };
+    if flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
         return Err(cancellation("request cancelled by the client"));
     }
     if !read_only && interrupts.closed.load(Ordering::SeqCst) {
@@ -366,7 +380,8 @@ fn handle<T: Handler>(
     let key = message["id"].to_string();
     let read_only = message["method"] == "tools/call"
         && message["params"]["name"].as_str().is_some_and(read_only);
-    let check = || request_check(interrupts, &key, read_only);
+    let flag = interrupts.flag(&key);
+    let check = || request_check(interrupts, &flag, read_only);
     let response = server.dispatch(message, &check);
     interrupts.finish(&key);
     let mut replies: Vec<Reply> = std::mem::take(&mut server.outbox)
@@ -446,7 +461,7 @@ pub fn run(handler: impl Handler) -> Result<()> {
                     }
                     continue;
                 }
-                pending.insert(id.to_string(), false);
+                pending.insert(id.to_string(), Arc::new(AtomicBool::new(false)));
             }
             match send.try_send(message) {
                 Ok(()) => {}
@@ -496,13 +511,40 @@ mod tests {
             state.cancel(&json!(id));
         }
         assert!(state.pending.lock().unwrap().is_empty());
-        state.pending.lock().unwrap().insert("1".into(), false);
+        register(&state, "1");
         state.cancel(&json!(1));
-        assert_eq!(state.pending.lock().unwrap().get("1"), Some(&true));
+        assert!(flag_of(&state, "1").load(Ordering::Relaxed));
         state.finish("1");
         state.cancel(&json!(1));
-        state.pending.lock().unwrap().insert("1".into(), false);
-        assert_eq!(state.pending.lock().unwrap().get("1"), Some(&false));
+        assert!(state.pending.lock().unwrap().is_empty());
+        register(&state, "1");
+        assert!(!flag_of(&state, "1").load(Ordering::Relaxed));
+    }
+    fn register(state: &Interrupts, key: &str) {
+        state
+            .pending
+            .lock()
+            .unwrap()
+            .insert(key.into(), Arc::new(AtomicBool::new(false)));
+    }
+    fn flag_of(state: &Interrupts, key: &str) -> Arc<AtomicBool> {
+        state.flag(key).unwrap().unwrap()
+    }
+    #[test]
+    fn cancel_from_another_thread_is_seen_without_the_map_lock() {
+        let state = Arc::new(Interrupts::default());
+        register(&state, "7");
+        let flag = flag_of(&state, "7");
+        assert!(request_check(&state, &Ok(Some(flag.clone())), true).is_ok());
+        let other = state.clone();
+        std::thread::spawn(move || other.cancel(&json!(7)))
+            .join()
+            .unwrap();
+        // Hold the map lock: the poll must not need it.
+        let _held = state.pending.lock().unwrap();
+        assert!(request_check(&state, &Ok(Some(flag)), true).is_err());
+        // Unknown ids are never cancelled.
+        assert!(request_check(&state, &Ok(None), false).is_ok());
     }
     #[derive(Default)]
     struct Invalid;
@@ -719,21 +761,13 @@ mod tests {
         let interrupts = Interrupts::default();
         interrupts.closed.store(true, Ordering::SeqCst);
         for (id, name) in [(1, "session_status"), (2, "windows_list")] {
-            interrupts
-                .pending
-                .lock()
-                .unwrap()
-                .insert(id.to_string(), false);
+            register(&interrupts, &id.to_string());
             let reply = only(handle(&mut s, &interrupts, queued(id, name)));
             assert_eq!(reply["id"], id);
             assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
         }
         for (id, name) in [(3, "type_text"), (4, "click_at"), (5, "window_control")] {
-            interrupts
-                .pending
-                .lock()
-                .unwrap()
-                .insert(id.to_string(), false);
+            register(&interrupts, &id.to_string());
             let reply = only(handle(&mut s, &interrupts, queued(id, name)));
             let error = &reply["result"]["structuredContent"];
             assert_eq!(reply["result"]["isError"], true, "{name}");
@@ -758,7 +792,7 @@ mod tests {
         let mut s = Server::<Recorder>::default();
         ready(&mut s, VERSION);
         let interrupts = Interrupts::default();
-        interrupts.pending.lock().unwrap().insert("1".into(), false);
+        register(&interrupts, "1");
         interrupts.cancel(&json!(1));
         let reply = only(handle(&mut s, &interrupts, queued(1, "session_status")));
         assert_eq!(reply["result"]["structuredContent"]["code"], "cancelled");

@@ -1,524 +1,34 @@
 use super::errors::{invalid_arguments, result as error_result};
-use super::input::{CaptureProof, drag_path, sleep_sliced, type_chunks};
-use crate::cli::{active, capture_region, locate_target, scaled_template, screen_region};
-use crate::commands::{display as display_command, session, window as window_command};
+use super::input::CaptureProof;
+use crate::commands::session;
 use crate::desktop;
-use autogui::{
-    AutoGui, Display, Error, FakeBackend, LocateOptions, MouseButton, Point, Rect, Result,
-    Screenshot, Window, stop::StopLatch,
-};
-use base64::Engine;
+use autogui::{AutoGui, Display, Error, Rect, Result, Window, stop::StopLatch};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::BufRead;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
 /// A successful result: the object as JSON text (for older clients and
 /// people reading transcripts) and as `structuredContent` (matching the
 /// tool's `outputSchema`). The server drops `structuredContent` for clients
 /// that negotiated a protocol older than 2025-06-18.
-fn text(value: Value) -> Value {
+pub(super) fn text(value: Value) -> Value {
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false})
 }
-fn rect(rect: Rect) -> Value {
+pub(super) fn rect(rect: Rect) -> Value {
     json!({"left":rect.left,"top":rect.top,"width":rect.width,"height":rect.height})
 }
 fn display_info(display: &Display) -> Value {
     json!({"device_name":display.name(),"friendly_name":display.friendly_name(),"id":display.id(),"rect":rect(display.bounds()),"primary":display.is_primary(),"coordinates":"windows desktop physical pixels"})
 }
-/// Lossless PNG for MCP captures: zlib level 1 with the Sub filter. On a
-/// synthetic 1920x1080 desktop this is ~3.7x faster and ~43% smaller than
-/// `write_to` (image 0.25 defaults: fdeflate "fast" + adaptive filtering,
-/// whose per-row filter search dominates); see `png_encode_bench`.
-fn encode_png(
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-    compression: image::codecs::png::CompressionType,
-    filter: image::codecs::png::FilterType,
-) -> Result<Vec<u8>> {
-    use image::ImageEncoder;
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new_with_quality(&mut bytes, compression, filter)
-        .write_image(pixels, width, height, image::ExtendedColorType::Rgb8)
-        .map_err(|e| Error::Screenshot(e.to_string()))?;
-    Ok(bytes)
-}
-fn png(frame: Screenshot, metadata: Value) -> Result<Value> {
-    let expected = u64::from(frame.width) * u64::from(frame.height) * 3;
-    if frame.width == 0 || frame.height == 0 || frame.pixels.len() as u64 != expected {
-        return Err(Error::InvalidArgument("invalid frame"));
-    }
-    let bytes = encode_png(
-        frame.width,
-        frame.height,
-        &frame.pixels,
-        image::codecs::png::CompressionType::Level(1),
-        image::codecs::png::FilterType::Sub,
-    )?;
-    if bytes.len() > 12 * 1024 * 1024 {
-        return Err(Error::InvalidArgument(
-            "PNG exceeds 12 MiB; request a smaller region",
-        ));
-    }
-    // Image tools keep the image block; the metadata is also structured.
-    Ok(
-        json!({"content":[{"type":"text","text":metadata.to_string()},
-        {"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(bytes)}],
-        "structuredContent":metadata,"isError":false}),
-    )
-}
-/// Accepted `max_width` range for `capture` and `display_capture`.
-const MAX_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 256..=16_384;
-
-/// Rejects an out-of-range `max_width` before a capture has any effect.
-fn check_max_width(max_width: Option<u32>) -> Result<()> {
-    match max_width {
-        Some(w) if !MAX_WIDTH_RANGE.contains(&w) => {
-            Err(Error::InvalidArgument("max_width must be 256..16384"))
-        }
-        _ => Ok(()),
-    }
-}
-fn to_i32(v: u32) -> Result<i32> {
-    i32::try_from(v).map_err(|_| Error::InvalidArgument("image dimensions overflow"))
-}
-/// The image returned to the agent: `frame` itself, or a copy at most
-/// `max_width` wide with the aspect ratio kept. The proof keeps the
-/// full-resolution frame for its pixel checks.
-fn agent_image(frame: &Screenshot, max_width: Option<u32>) -> Result<Screenshot> {
-    check_max_width(max_width)?;
-    let Some(max_width) = max_width.filter(|&w| frame.width > w) else {
-        return Ok(frame.clone());
-    };
-    let height = (u64::from(frame.height) * u64::from(max_width) + u64::from(frame.width) / 2)
-        / u64::from(frame.width);
-    let height = u32::try_from(height.max(1))
-        .map_err(|_| Error::InvalidArgument("image dimensions overflow"))?;
-    let source = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(
-        frame.width,
-        frame.height,
-        frame.pixels.as_slice(),
-    )
-    .ok_or(Error::InvalidArgument("invalid frame"))?;
-    let scaled = image::imageops::thumbnail(&source, max_width, height);
-    Screenshot::new(max_width, height, scaled.into_raw())
-}
-/// Image size and scale metadata shared by both capture tools.
-fn image_metadata(metadata: &mut Value, image: &Screenshot, region: Rect) {
-    metadata["image"] = json!({"width":image.width,"height":image.height});
-    metadata["scale"] = json!(f64::from(image.width) / f64::from(region.width.max(1)));
-}
-fn info(window: &Window) -> Result<Value> {
-    Ok(
-        json!({"hwnd":window.hwnd().to_string(),"title":window.title()?,"rect":rect(window.box_rect()?),
-        "active":window.is_active()?,"minimized":window.is_minimized()?,"maximized":window.is_maximized()?}),
-    )
-}
-fn decode<T: for<'a> Deserialize<'a>>(value: Value) -> Result<T> {
+pub(super) fn decode<T: for<'a> Deserialize<'a>>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(invalid_arguments)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct List {
-    title: Option<String>,
-    process: Option<String>,
-    foreground: Option<bool>,
-    titled_only: Option<bool>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WindowWait {
-    title: Option<String>,
-    process: Option<String>,
-    state: String,
-    timeout: Option<f64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AppLaunch {
-    path: String,
-    args: Option<Vec<String>>,
-    cwd: Option<String>,
-    wait_title: Option<String>,
-    timeout: Option<f64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    target: String,
-    display: Option<String>,
-    max_width: Option<u32>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Empty {}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CaptureRect {
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DisplayCapture {
-    display: String,
-    region: Option<CaptureRect>,
-    max_width: Option<u32>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DisplayMove {
-    target: String,
-    display: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Control {
-    target: String,
-    action: String,
-    x: Option<i32>,
-    y: Option<i32>,
-    width: Option<i32>,
-    height: Option<i32>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Search {
-    target: String,
-    display: Option<String>,
-    template: String,
-    confidence: Option<f64>,
-    exact: Option<bool>,
-    timeout: Option<f64>,
-    scale: Option<f64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TypeText {
-    target: String,
-    text: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CapturedPoint {
-    target: Option<String>,
-    display: Option<String>,
-    capture_id: String,
-    x: i32,
-    y: i32,
-    button: Option<String>,
-    clicks: Option<u32>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PointerMove {
-    target: Option<String>,
-    display: Option<String>,
-    capture_id: String,
-    x: i32,
-    y: i32,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Drag {
-    target: Option<String>,
-    display: Option<String>,
-    capture_id: String,
-    x: i32,
-    y: i32,
-    to_x: i32,
-    to_y: i32,
-    button: Option<String>,
-    duration_ms: Option<u64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PathPoint {
-    x: i32,
-    y: i32,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DragPath {
-    target: Option<String>,
-    display: Option<String>,
-    capture_id: String,
-    points: Vec<PathPoint>,
-    button: Option<String>,
-    duration_ms: Option<u64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Scroll {
-    target: Option<String>,
-    display: Option<String>,
-    capture_id: String,
-    x: i32,
-    y: i32,
-    clicks: i32,
-    horizontal: Option<bool>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Hotkey {
-    target: String,
-    keys: Vec<String>,
-    presses: Option<u32>,
-}
-
-/// What a capture-bound pointer call will do once its proof is verified.
-enum PointerAction {
-    Click(MouseButton, u32),
-    Scroll(i32, bool),
-    Move,
-    Drag(Point, MouseButton, Duration),
-    /// Image-relative points until the proof maps each one to desktop pixels.
-    Path(Vec<Point>, MouseButton, Duration),
-}
-struct PointerCall {
-    target: Option<String>,
-    display: Option<String>,
-    capture_id: String,
-    x: i32,
-    y: i32,
-    action: PointerAction,
-    /// Drag destination in image-relative pixels.
-    to: Option<(i32, i32)>,
-}
-
-fn pointer_call(name: &str, args: Value) -> Result<PointerCall> {
-    Ok(match name {
-        "scroll" => {
-            let a: Scroll = decode(args)?;
-            if a.clicks == 0 || !(-100..=100).contains(&a.clicks) {
-                return Err(Error::InvalidArgument(
-                    "scroll clicks must be -100..100 and nonzero",
-                ));
-            }
-            PointerCall {
-                target: a.target,
-                display: a.display,
-                capture_id: a.capture_id,
-                x: a.x,
-                y: a.y,
-                action: PointerAction::Scroll(a.clicks, a.horizontal.unwrap_or(false)),
-                to: None,
-            }
-        }
-        "pointer_move" => {
-            let a: PointerMove = decode(args)?;
-            PointerCall {
-                target: a.target,
-                display: a.display,
-                capture_id: a.capture_id,
-                x: a.x,
-                y: a.y,
-                action: PointerAction::Move,
-                to: None,
-            }
-        }
-        "drag" => {
-            let a: Drag = decode(args)?;
-            let duration = a.duration_ms.unwrap_or(300);
-            if duration > 5000 {
-                return Err(Error::InvalidArgument("duration_ms must be 0..5000"));
-            }
-            PointerCall {
-                target: a.target,
-                display: a.display,
-                capture_id: a.capture_id,
-                x: a.x,
-                y: a.y,
-                action: PointerAction::Drag(
-                    Point::new(0, 0), // replaced by the mapped destination
-                    super::input::button(a.button.as_deref())?,
-                    Duration::from_millis(duration),
-                ),
-                to: Some((a.to_x, a.to_y)),
-            }
-        }
-        "drag_path" => {
-            let a: DragPath = decode(args)?;
-            if !(2..=256).contains(&a.points.len()) {
-                return Err(Error::InvalidArgument("points must contain 2..256 entries"));
-            }
-            let duration = a.duration_ms.unwrap_or(600);
-            if duration > 10000 {
-                return Err(Error::InvalidArgument("duration_ms must be 0..10000"));
-            }
-            let points: Vec<Point> = a.points.iter().map(|p| Point::new(p.x, p.y)).collect();
-            let start = points[0];
-            PointerCall {
-                target: a.target,
-                display: a.display,
-                capture_id: a.capture_id,
-                x: start.x,
-                y: start.y,
-                action: PointerAction::Path(
-                    points,
-                    super::input::button(a.button.as_deref())?,
-                    Duration::from_millis(duration),
-                ),
-                to: None,
-            }
-        }
-        _ => {
-            let a: CapturedPoint = decode(args)?;
-            let clicks = a.clicks.unwrap_or(1);
-            if !(1..=3).contains(&clicks) {
-                return Err(Error::InvalidArgument("clicks must be 1..3"));
-            }
-            PointerCall {
-                target: a.target,
-                display: a.display,
-                capture_id: a.capture_id,
-                x: a.x,
-                y: a.y,
-                action: PointerAction::Click(super::input::button(a.button.as_deref())?, clicks),
-                to: None,
-            }
-        }
-    })
-}
-
-/// Moves a held button from `from` to `to`. The primary display uses one
-/// linear tween; an explicit display moves in three validated steps.
-fn drag_move(
-    gui: &mut AutoGui,
-    display: Option<&Display>,
-    from: Point,
-    to: Point,
-    duration: Duration,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    check()?;
-    match display {
-        None => gui.move_to(to.x, to.y, duration, autogui::tweens::linear)?,
-        Some(display) => {
-            for point in drag_path(from, to, 3) {
-                // The button is held: keep cancellation and the fail-safe live.
-                sleep_sliced(duration / 3, || {
-                    check()?;
-                    failsafe(gui)
-                })?;
-                gui.move_to_display(display, point)?;
-            }
-        }
-    }
-    check()
-}
-
-/// Moves a held button through `points[1..]` on an explicit display, one
-/// validated display point per segment. The duration is split by segment
-/// length, as in `AutoGui::drag_path`.
-fn drag_path_display(
-    gui: &mut AutoGui,
-    display: &Display,
-    points: &[Point],
-    duration: Duration,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<()> {
-    check()?;
-    let durations = super::input::path_durations(points, duration);
-    // Per-move pauses would stretch a 256-point path by seconds; the segment
-    // durations already pace the stroke. The pause is restored on every path.
-    let pause = std::mem::take(&mut gui.settings_mut().pause);
-    let mut moved = Ok(());
-    for (dest, segment) in points[1..].iter().zip(durations) {
-        // The button is held: keep cancellation and the fail-safe live.
-        moved = sleep_sliced(segment, || {
-            check()?;
-            failsafe(gui)
-        })
-        .and_then(|()| gui.move_to_display(display, *dest));
-        if moved.is_err() {
-            break;
-        }
-    }
-    gui.settings_mut().pause = pause;
-    moved?;
-    check()
-}
-
-/// The corner fail-safe on the current cursor position, for waits the
-/// library does not perform itself.
-fn failsafe(gui: &AutoGui) -> Result<()> {
-    let settings = gui.settings();
-    if !settings.failsafe {
-        return Ok(());
-    }
-    let position = gui.position()?;
-    if settings.failsafe_points.contains(&position) {
-        Err(Error::FailSafe(position))
-    } else {
-        Ok(())
-    }
-}
-
-/// Rejects unknown key names using a throwaway fake backend, so validation
-/// never activates a window or sends input.
-/// The emergency stop chord (SPEC §19) is never injected: `GetAsyncKeyState`
-/// also sees synthetic keys, so sending it would stop the session itself.
-fn is_stop_chord(keys: &[&str]) -> bool {
-    let has = |names: &[&str]| {
-        keys.iter()
-            .any(|k| names.contains(&k.trim().to_ascii_lowercase().as_str()))
-    };
-    has(&["ctrl", "ctrlleft", "ctrlright", "control"])
-        && has(&["alt", "altleft", "altright", "option"])
-        && has(&["f12"])
-}
-
-fn validate_keys(keys: &[&str]) -> Result<()> {
-    if is_stop_chord(keys) {
-        return Err(Error::InvalidArgument(
-            "ctrl+alt+f12 is reserved for the emergency stop and is never sent",
-        ));
-    }
-    let mut fake = AutoGui::with_fake(FakeBackend::new(1, 1));
-    fake.settings_mut().failsafe = false;
-    fake.settings_mut().pause = Duration::ZERO;
-    fake.hotkey(keys)
-}
-
-fn window_filter(
-    title: Option<String>,
-    process: Option<String>,
-    foreground: bool,
-    titled_only: bool,
-) -> Result<desktop::WindowFilter> {
-    if title.as_ref().is_some_and(|t| t.chars().count() > 256)
-        || process.as_ref().is_some_and(|p| p.chars().count() > 260)
-    {
-        return Err(Error::InvalidArgument("title/process filter is too long"));
-    }
-    Ok(desktop::WindowFilter {
-        title,
-        process,
-        foreground,
-        titled_only,
-    })
-}
-
-fn wait_timeout(timeout: Option<f64>, default: f64) -> Result<Duration> {
-    let timeout = timeout.unwrap_or(default);
-    if !(0.0..=30.0).contains(&timeout) {
-        return Err(Error::InvalidArgument("timeout must be 0..30 seconds"));
-    }
-    Ok(Duration::from_secs_f64(timeout))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Saver {
-    action: String,
-    seconds: Option<u64>,
-}
 
 #[derive(Default)]
 pub struct Session {
@@ -528,13 +38,16 @@ pub struct Session {
     displays: HashMap<String, Display>,
     display_generation: u64,
     capture_generation: u64,
-    capture: Option<CaptureProof>,
-    pause: Option<PauseLease>,
+    /// The latest unused capture proof (`mcp/capture.rs`, `mcp/pointer.rs`).
+    pub(super) capture: Option<CaptureProof>,
+    /// Screensaver pause owned by this session (`mcp/screensaver.rs`).
+    pub(super) pause: Option<super::screensaver::PauseLease>,
     /// Ctrl+Alt+F12 latch for this connection (SPEC §19).
     stop: StopLatch,
     /// UI Automation client and element refs (`mcp/ui.rs`).
     pub(super) ui: super::ui::UiState,
     /// Nesting depth of `call`; above zero while `run` executes its steps.
+    /// Only [`DepthGuard`] changes it.
     depth: u32,
     /// Hides the on-screen notice when the connection ends.
     _notice: NoticeGuard,
@@ -546,6 +59,36 @@ struct NoticeGuard;
 impl Drop for NoticeGuard {
     fn drop(&mut self) {
         crate::overlay::hide();
+    }
+}
+
+/// Counts one level of `call` nesting for as long as it lives. It borrows
+/// the session mutably and derefs to it, so the guarded work runs through
+/// the guard; `Drop` restores the depth on return and also while a panic
+/// unwinds (the runtime DLL catches panics and keeps the thread-local
+/// session), so a panicking tool never leaves later calls marked `in_run`.
+struct DepthGuard<'a>(&'a mut Session);
+
+impl<'a> DepthGuard<'a> {
+    fn enter(session: &'a mut Session) -> Self {
+        session.depth = session.depth.saturating_add(1);
+        Self(session)
+    }
+}
+impl Deref for DepthGuard<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        self.0
+    }
+}
+impl DerefMut for DepthGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Session {
+        self.0
+    }
+}
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.depth = self.0.depth.saturating_sub(1);
     }
 }
 
@@ -588,7 +131,7 @@ impl Session {
         Ok(window.clone())
     }
     /// Replaces all window targets with a new generation, like windows_list.
-    fn register(
+    pub(super) fn register(
         &mut self,
         mut windows: Vec<Window>,
         check: &dyn Fn() -> Result<()>,
@@ -606,7 +149,7 @@ impl Session {
         let mut results = Vec::new();
         for (index, window) in windows.into_iter().enumerate() {
             check()?;
-            let mut detail = match info(&window) {
+            let mut detail = match super::window::info(&window) {
                 Ok(v) => v,
                 Err(Error::WindowNotFound) => continue,
                 Err(e) => return Err(e),
@@ -633,6 +176,14 @@ impl Session {
         display.validate()?;
         Ok(display.clone())
     }
+    /// The next single-use capture id (`c1`, `c2`, ...).
+    pub(super) fn next_capture_id(&mut self) -> Result<String> {
+        self.capture_generation = self
+            .capture_generation
+            .checked_add(1)
+            .ok_or(Error::InvalidArgument("restart session"))?;
+        Ok(format!("c{}", self.capture_generation))
+    }
     /// Runs one MCP tool. Shows the on-screen notice and writes the action
     /// log (SPEC §22) around [`dispatch`](Self::dispatch); `run` steps come
     /// back through here, so each step is logged on its own.
@@ -656,9 +207,7 @@ impl Session {
             (window, crate::action_log::redact_tool_args(name, &args))
         });
         let in_run = self.depth > 0;
-        self.depth += 1;
-        let result = self.dispatch(name, args, check);
-        self.depth -= 1;
+        let result = DepthGuard::enter(self).dispatch(name, args, check);
         if self.stop.tripped() {
             crate::overlay::hide();
         }
@@ -709,158 +258,12 @@ impl Session {
             self.capture = None;
         }
         match name {
-            "displays_list" => {
-                let _: Empty = decode(args)?;
-                let displays = Display::all()?;
-                self.display_generation = self
-                    .display_generation
-                    .checked_add(1)
-                    .ok_or(Error::InvalidArgument("restart session"))?;
-                self.displays.clear();
-                let mut results = Vec::new();
-                for (index, display) in displays.into_iter().enumerate() {
-                    check()?;
-                    let key = format!("d{}-{index}", self.display_generation);
-                    let mut detail = display_info(&display);
-                    detail["display"] = json!(key);
-                    self.displays.insert(key, display);
-                    results.push(detail);
-                }
-                Ok(text(
-                    json!({"displays":results,"note":"Physical and IDD virtual monitors share the Windows input desktop. Re-enumerate after changing display topology."}),
-                ))
-            }
+            "displays_list" => self.displays_list(args, check),
             "session_status" => {
                 let _: Empty = decode(args)?;
                 check()?;
                 let facts = session::gather()?;
                 Ok(text(session::to_json(&facts, &session::assess(&facts))))
-            }
-            "display_capture" => {
-                let a: DisplayCapture = decode(args)?;
-                let display = self.display(&a.display)?;
-                let region = a
-                    .region
-                    .map(|r| Rect::new(r.left, r.top, r.width, r.height))
-                    .unwrap_or(display.bounds());
-                if region.width <= 0
-                    || region.height <= 0
-                    || i64::from(region.width) * i64::from(region.height) > 16_777_216
-                {
-                    return Err(Error::InvalidArgument(
-                        "capture region must be positive and at most 16 megapixels",
-                    ));
-                }
-                check_max_width(a.max_width)?;
-                check()?;
-                let frame = self.gui()?.screenshot_display_region(&display, region)?;
-                check()?;
-                let image = agent_image(&frame, a.max_width)?;
-                self.capture_generation = self
-                    .capture_generation
-                    .checked_add(1)
-                    .ok_or(Error::InvalidArgument("restart session"))?;
-                let id = format!("c{}", self.capture_generation);
-                let taken = Instant::now();
-                let mut metadata = json!({"display":a.display,"device_name":display.name(),"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned PNG; origin at its top-left; use with display (not target)","expires_in_seconds":60,"single_use":true});
-                image_metadata(&mut metadata, &image, region);
-                let size = (to_i32(image.width)?, to_i32(image.height)?);
-                let output = png(image, metadata)?;
-                // Screen-level proof: no window, bounds are the captured region.
-                self.capture = Some(CaptureProof {
-                    id,
-                    target: None,
-                    display: Some(a.display),
-                    bounds: region,
-                    region,
-                    frame,
-                    image: size,
-                    taken,
-                });
-                Ok(output)
-            }
-            "window_to_display" => {
-                let a: DisplayMove = decode(args)?;
-                let display = self.display(&a.display)?;
-                let window = self.target(&a.target)?;
-                let previous = info(&window)?;
-                check()?;
-                display_command::move_window(&window, &display, check)?;
-                check()?;
-                Ok(text(
-                    json!({"target":a.target,"display":a.display,"previous":previous,"current":info(&window)?}),
-                ))
-            }
-            "windows_list" => {
-                let a: List = decode(args)?;
-                let filter = window_filter(
-                    a.title,
-                    a.process,
-                    a.foreground.unwrap_or(false),
-                    a.titled_only.unwrap_or(false),
-                )?;
-                check()?;
-                let windows = desktop::list(self.gui()?, &filter)?;
-                let results = self.register(windows, check)?;
-                Ok(text(
-                    json!({"windows":results,"coordinates":"windows desktop physical pixels; origin at primary top-left"}),
-                ))
-            }
-            "window_wait" => {
-                let a: WindowWait = decode(args)?;
-                let state = desktop::WaitState::parse(&a.state)?;
-                let timeout = wait_timeout(a.timeout, 5.0)?;
-                if a.title.as_deref().is_none_or(str::is_empty)
-                    && a.process.as_deref().is_none_or(str::is_empty)
-                {
-                    return Err(Error::InvalidArgument("window_wait needs title or process"));
-                }
-                let filter = window_filter(a.title, a.process, false, false)?;
-                let start = Instant::now();
-                let windows = desktop::wait(self.gui()?, &filter, state, timeout, check)?;
-                let results = self.register(windows, check)?;
-                Ok(text(
-                    json!({"state":a.state,"elapsed_ms":start.elapsed().as_millis() as u64,"windows":results,"note":"targets refreshed; previous targets are invalid"}),
-                ))
-            }
-            "app_launch" => {
-                let a: AppLaunch = decode(args)?;
-                let timeout = wait_timeout(a.timeout, 10.0)?;
-                if a.wait_title.as_deref().is_some_and(|t| t.trim().is_empty()) {
-                    return Err(Error::InvalidArgument("wait_title must not be empty"));
-                }
-                let launch = desktop::Launch {
-                    path: a.path,
-                    args: a.args.unwrap_or_default(),
-                    cwd: a.cwd,
-                };
-                check()?;
-                let pid = desktop::launch(&launch)?;
-                let Some(title) = a.wait_title else {
-                    return Ok(text(
-                        json!({"pid":pid,"note":"process started; use window_wait or windows_list to find its window"}),
-                    ));
-                };
-                let filter = window_filter(Some(title), None, false, false)?;
-                let windows = desktop::wait(
-                    self.gui()?,
-                    &filter,
-                    desktop::WaitState::Present,
-                    timeout,
-                    check,
-                )
-                // Keep the variant/kind so describe() adds the matching hint once.
-                .map_err(|e| match e {
-                    Error::Io(e) => Error::Io(std::io::Error::new(
-                        e.kind(),
-                        format!("process {pid} started, but {e}"),
-                    )),
-                    e => e,
-                })?;
-                let results = self.register(windows, check)?;
-                Ok(text(
-                    json!({"pid":pid,"windows":results,"note":"targets refreshed; window may belong to a different process than pid"}),
-                ))
             }
             "cursor_position" => {
                 let _: Empty = decode(args)?;
@@ -870,378 +273,15 @@ impl Session {
                     json!({"x":point.x,"y":point.y,"coordinates":"windows desktop physical pixels; origin at primary top-left"}),
                 ))
             }
-            "window_control" => {
-                let a: Control = decode(args)?;
-                let pair = match a.action.as_str() {
-                    "move" if a.width.is_none() && a.height.is_none() => Some((
-                        a.x.ok_or(Error::InvalidArgument("x required"))?,
-                        a.y.ok_or(Error::InvalidArgument("y required"))?,
-                    )),
-                    "resize" if a.x.is_none() && a.y.is_none() => Some((
-                        a.width.ok_or(Error::InvalidArgument("width required"))?,
-                        a.height.ok_or(Error::InvalidArgument("height required"))?,
-                    )),
-                    _ if a.x.is_none()
-                        && a.y.is_none()
-                        && a.width.is_none()
-                        && a.height.is_none() =>
-                    {
-                        None
-                    }
-                    _ => return Err(Error::InvalidArgument("coordinates do not match action")),
-                };
-                let window = self.target(&a.target)?;
-                check()?;
-                window_command::apply(&window, &a.action, pair)?;
-                if a.action == "close" {
-                    Ok(text(
-                        json!({"close_requested":true,"note":"WM_CLOSE posted; app may request confirmation or remain open"}),
-                    ))
-                } else {
-                    Ok(text(info(&window)?))
-                }
-            }
-            "capture" => {
-                let a: Target = decode(args)?;
-                check_max_width(a.max_width)?;
-                let display = a
-                    .display
-                    .as_deref()
-                    .map(|key| self.display(key))
-                    .transpose()?;
-                let window = self.target(&a.target)?;
-                check()?;
-                window.activate()?;
-                active(&window)?;
-                let bounds = window.box_rect()?;
-                check()?;
-                let region = screen_region(self.gui()?, &window, display.as_ref())?;
-                if i64::from(region.width) * i64::from(region.height) > 16_777_216 {
-                    return Err(Error::InvalidArgument(
-                        "capture exceeds 16 megapixels; resize window",
-                    ));
-                }
-                let frame = capture_region(self.gui()?, display.as_ref(), region)?;
-                active(&window)?;
-                if bounds != window.box_rect()? {
-                    return Err(Error::InvalidArgument("window moved during capture; retry"));
-                }
-                check()?;
-                let image = agent_image(&frame, a.max_width)?;
-                self.capture_generation = self
-                    .capture_generation
-                    .checked_add(1)
-                    .ok_or(Error::InvalidArgument("restart session"))?;
-                let id = format!("c{}", self.capture_generation);
-                let taken = Instant::now();
-                let mut metadata = json!({"target":a.target,"display":a.display,"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned PNG; origin at its top-left","expires_in_seconds":60,"single_use":true});
-                image_metadata(&mut metadata, &image, region);
-                let size = (to_i32(image.width)?, to_i32(image.height)?);
-                let output = png(image, metadata)?;
-                self.capture = Some(CaptureProof {
-                    id,
-                    target: Some(a.target),
-                    display: a.display,
-                    bounds,
-                    region,
-                    frame,
-                    image: size,
-                    taken,
-                });
-                Ok(output)
-            }
+            "capture" | "display_capture" => super::capture::call(self, name, args, check),
+            "windows_list" | "window_wait" | "app_launch" | "window_control"
+            | "window_to_display" => super::window::call(self, name, args, check),
             "click_at" | "scroll" | "pointer_move" | "drag" | "drag_path" => {
-                let proof = self.capture.take().ok_or(Error::InvalidArgument(
-                    "no unused capture; call capture or display_capture first",
-                ))?;
-                let mut a = pointer_call(name, args)?;
-                let (target, display_key) = (a.target.as_deref(), a.display.as_deref());
-                let point = proof.point(target, display_key, &a.capture_id, a.x, a.y)?;
-                if let (PointerAction::Drag(to, _, _), Some((x, y))) = (&mut a.action, a.to) {
-                    *to = proof.point(target, display_key, &a.capture_id, x, y)?;
-                }
-                if let PointerAction::Path(points, _, _) = &mut a.action {
-                    for p in points.iter_mut() {
-                        *p = proof.point(target, display_key, &a.capture_id, p.x, p.y)?;
-                    }
-                }
-                let window = proof
-                    .target
-                    .as_deref()
-                    .map(|key| self.target(key))
-                    .transpose()?;
-                let display = proof
-                    .display
-                    .as_deref()
-                    .map(|key| self.display(key))
-                    .transpose()?;
-                let gui = self.gui()?;
-                proof.verify(gui, window.as_ref(), display.as_ref(), point, check)?;
-                if let PointerAction::Drag(to, _, _) = a.action {
-                    proof.verify(gui, window.as_ref(), display.as_ref(), to, check)?;
-                }
-                let path_end = match &a.action {
-                    PointerAction::Path(points, _, _) => points.last().copied(),
-                    _ => None,
-                };
-                if let Some(last) = path_end {
-                    proof.verify(gui, window.as_ref(), display.as_ref(), last, check)?;
-                }
-                if let Some(display) = &display {
-                    gui.move_to_display(display, point)?;
-                } else {
-                    gui.move_to_xy(point.x, point.y)?;
-                }
-                proof.verify(gui, window.as_ref(), display.as_ref(), point, check)?;
-                if gui.position()? != point {
-                    return Err(Error::InvalidArgument(
-                        "cursor moved before input; capture again",
-                    ));
-                }
-                let mut detail = json!({"target":a.target,"display":a.display,"capture_id":a.capture_id,"x":point.x,"y":point.y,"note":"input sent; capture again to verify and obtain a new single-use proof"});
-                match a.action {
-                    PointerAction::Scroll(clicks, horizontal) => {
-                        if horizontal {
-                            gui.hscroll(clicks)?;
-                        } else {
-                            gui.scroll(clicks)?;
-                        }
-                        detail["scroll_clicks"] = json!(clicks);
-                        detail["horizontal"] = json!(horizontal);
-                    }
-                    PointerAction::Click(button, clicks) => {
-                        gui.click_ex(None, None, clicks, Duration::from_millis(50), button)?;
-                        detail["clicked"] = json!(true);
-                        detail["button"] = json!(format!("{button:?}").to_lowercase());
-                        detail["clicks"] = json!(clicks);
-                    }
-                    PointerAction::Move => {
-                        detail["moved"] = json!(true);
-                        detail["note"] = json!("cursor moved; no button or wheel input sent");
-                    }
-                    PointerAction::Drag(to, button, duration) => {
-                        check()?;
-                        if let Some(window) = &window {
-                            active(window)?;
-                        }
-                        gui.mouse_down(button)?;
-                        // The button is released on every path, including errors.
-                        let moved = drag_move(gui, display.as_ref(), point, to, duration, check);
-                        let released = gui.mouse_up(button);
-                        moved?;
-                        released?;
-                        detail["dragged"] = json!(true);
-                        detail["to"] = json!({"x":to.x,"y":to.y});
-                        detail["button"] = json!(format!("{button:?}").to_lowercase());
-                    }
-                    PointerAction::Path(points, button, duration) => {
-                        check()?;
-                        if let Some(window) = &window {
-                            active(window)?;
-                        }
-                        match &display {
-                            // The library holds the button, releases it on every
-                            // path and keeps the fail-safe on each segment.
-                            None => gui.drag_path(&points, duration, button)?,
-                            Some(display) => {
-                                gui.mouse_down(button)?;
-                                // The button is released on every path, including errors.
-                                let moved =
-                                    drag_path_display(gui, display, &points, duration, check);
-                                let released = gui.mouse_up(button);
-                                moved?;
-                                released?;
-                            }
-                        }
-                        let to = points.last().copied().unwrap_or(point);
-                        detail["dragged"] = json!(true);
-                        detail["points_sent"] = json!(points.len());
-                        detail["to"] = json!({"x":to.x,"y":to.y});
-                        detail["button"] = json!(format!("{button:?}").to_lowercase());
-                    }
-                }
-                Ok(text(detail))
+                super::pointer::call(self, name, args, check)
             }
-            "locate" | "click_image" => {
-                let a: Search = decode(args)?;
-                let display = a
-                    .display
-                    .as_deref()
-                    .map(|key| self.display(key))
-                    .transpose()?;
-                let timeout = a.timeout.unwrap_or(5.0);
-                if !(0.0..=30.0).contains(&timeout) {
-                    return Err(Error::InvalidArgument("timeout must be 0..30 seconds"));
-                }
-                let confidence = if a.exact.unwrap_or(false) {
-                    if a.confidence.is_some() {
-                        return Err(Error::InvalidArgument(
-                            "exact and confidence cannot be combined",
-                        ));
-                    }
-                    None
-                } else {
-                    let value = a.confidence.unwrap_or(0.95);
-                    if !(0.0..=1.0).contains(&value) {
-                        return Err(Error::InvalidArgument("confidence must be 0..1"));
-                    }
-                    if !cfg!(feature = "opencv") {
-                        return Err(Error::FeatureDisabled("opencv"));
-                    }
-                    Some(value as f32)
-                };
-                if !std::path::Path::new(&a.template).is_absolute() {
-                    return Err(Error::InvalidArgument(
-                        "template must be an absolute local image path",
-                    ));
-                }
-                if std::fs::metadata(&a.template)?.len() > 32 * 1024 * 1024 {
-                    return Err(Error::InvalidArgument("template file exceeds 32 MiB"));
-                }
-                let needle = scaled_template(&a.template, a.scale.unwrap_or(1.0))?;
-                if u64::from(needle.width) * u64::from(needle.height) > 4_194_304 {
-                    return Err(Error::InvalidArgument("template exceeds 4 megapixels"));
-                }
-                let window = self.target(&a.target)?;
-                check()?;
-                window.activate()?;
-                let gui = self.gui()?;
-                let (found, bounds) = locate_target(
-                    gui,
-                    &window,
-                    &needle,
-                    confidence,
-                    Duration::from_secs_f64(timeout),
-                    display.as_ref(),
-                    check,
-                )?;
-                let point = autogui::center(found);
-                if name == "click_image" {
-                    let frame = capture_region(gui, display.as_ref(), found)?;
-                    gui.locate(
-                        &needle,
-                        &frame,
-                        &LocateOptions {
-                            confidence,
-                            ..Default::default()
-                        },
-                    )?;
-                    check()?;
-                    active(&window)?;
-                    if window.box_rect()? != bounds {
-                        return Err(Error::InvalidArgument("window moved; retry recognition"));
-                    }
-                    if let Some(display) = &display {
-                        gui.move_to_display(display, point)?;
-                        check()?;
-                        active(&window)?;
-                        display.validate()?;
-                        if window.box_rect()? != bounds || gui.position()? != point {
-                            return Err(Error::InvalidArgument(
-                                "target or cursor moved before click; retry recognition",
-                            ));
-                        }
-                        gui.click()?;
-                    } else {
-                        gui.click_xy(point.x, point.y)?;
-                    }
-                }
-                Ok(text(
-                    json!({"rect":rect(found),"center":{"x":point.x,"y":point.y},"clicked":name=="click_image","display":a.display,"coordinates":"windows desktop physical pixels"}),
-                ))
-            }
-            "type_text" => {
-                let a: TypeText = decode(args)?;
-                let count = a.text.chars().count();
-                if count > 4096 {
-                    return Err(Error::InvalidArgument(
-                        "text exceeds 4096 characters; send smaller chunks",
-                    ));
-                }
-                let window = self.target(&a.target)?;
-                check()?;
-                window.activate()?;
-                type_chunks(&a.text, |chunk| {
-                    check()?;
-                    active(&window)?;
-                    self.gui()?.write(chunk, Duration::ZERO)
-                })?;
-                Ok(text(
-                    json!({"characters_sent":count,"note":"input sent; capture/inspect the app to confirm its result"}),
-                ))
-            }
-            "hotkey" => {
-                let a: Hotkey = decode(args)?;
-                if a.keys.is_empty()
-                    || a.keys.len() > 8
-                    || a.keys.iter().any(|k| k.is_empty() || k.len() > 32)
-                {
-                    return Err(Error::InvalidArgument(
-                        "use 1..8 canonical keys, e.g. ctrl,a or enter",
-                    ));
-                }
-                let presses = a.presses.unwrap_or(1);
-                if !(1..=50).contains(&presses) {
-                    return Err(Error::InvalidArgument("presses must be 1..50"));
-                }
-                let keys: Vec<&str> = a.keys.iter().map(String::as_str).collect();
-                // Unknown key names fail here, before focus changes.
-                validate_keys(&keys)?;
-                let window = self.target(&a.target)?;
-                check()?;
-                window.activate()?;
-                for _ in 0..presses {
-                    active(&window)?;
-                    check()?;
-                    self.gui()?.hotkey(&keys)?;
-                }
-                Ok(text(json!({"keys_sent":a.keys,"presses":presses})))
-            }
-            "screensaver" => {
-                let a: Saver = decode(args)?;
-                if a.action == "pause" {
-                    let seconds = a.seconds.unwrap_or(900);
-                    if !(1..=86400).contains(&seconds) {
-                        return Err(Error::InvalidArgument("seconds must be 1..86400"));
-                    }
-                    if let Some(pause) = self.pause.as_mut()
-                        && pause.child.try_wait()?.is_none()
-                    {
-                        return Err(Error::InvalidArgument(
-                            "this session already owns a pause; resume first",
-                        ));
-                    }
-                    self.pause = None;
-                    check()?;
-                    let pause = PauseLease::start(seconds)?;
-                    check()?; // Cancellation during startup drops the lease and restores settings.
-                    self.pause = Some(pause);
-                    Ok(text(
-                        json!({"paused":true,"seconds":seconds,"restore":"timer, resume, or MCP disconnection"}),
-                    ))
-                } else {
-                    if a.seconds.is_some()
-                        || !["status", "resume", "stop"].contains(&a.action.as_str())
-                    {
-                        return Err(Error::InvalidArgument(
-                            "screensaver status|pause [seconds]|resume|stop",
-                        ));
-                    }
-                    check()?;
-                    let output = child_command()?.args(["screensaver", &a.action]).output()?;
-                    if !output.status.success() {
-                        return Err(Error::Input(
-                            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                        ));
-                    }
-                    if a.action == "resume" {
-                        self.pause = None;
-                    }
-                    Ok(text(
-                        json!({"action":a.action,"status_text":String::from_utf8_lossy(&output.stdout).trim()}),
-                    ))
-                }
-            }
+            "locate" | "click_image" => super::locate::call(self, name, args, check),
+            "type_text" | "hotkey" => super::keyboard::call(self, name, args, check),
+            "screensaver" => super::screensaver::call(self, args, check),
             "ui_snapshot" | "ui_click" | "ui_set_value" | "ui_wait" => {
                 super::ui::call(self, name, args, check)
             }
@@ -1250,6 +290,29 @@ impl Session {
             "paste_text" => super::paste::call(self, name, args, check),
             _ => Err(Error::InvalidArgument("unknown tool")),
         }
+    }
+
+    /// `displays_list`: replaces all display references with a new generation.
+    fn displays_list(&mut self, args: Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+        let _: Empty = decode(args)?;
+        let displays = Display::all()?;
+        self.display_generation = self
+            .display_generation
+            .checked_add(1)
+            .ok_or(Error::InvalidArgument("restart session"))?;
+        self.displays.clear();
+        let mut results = Vec::new();
+        for (index, display) in displays.into_iter().enumerate() {
+            check()?;
+            let key = format!("d{}-{index}", self.display_generation);
+            let mut detail = display_info(&display);
+            detail["display"] = json!(key);
+            self.displays.insert(key, display);
+            results.push(detail);
+        }
+        Ok(text(
+            json!({"displays":results,"note":"Physical and IDD virtual monitors share the Windows input desktop. Re-enumerate after changing display topology."}),
+        ))
     }
 }
 
@@ -1267,91 +330,31 @@ impl autogui_protocol::server::Handler for Session {
     }
 }
 
-fn child_command() -> Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    Ok(command)
-}
-
-struct PauseLease {
-    child: Child,
-    input: Option<ChildStdin>,
-}
-impl PauseLease {
-    fn start(seconds: u64) -> Result<Self> {
-        let mut child = child_command()?
-            .args(["screensaver", "pause", &seconds.to_string(), "--managed"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        let input = child.stdin.take();
-        let output = child
-            .stdout
-            .take()
-            .ok_or(Error::Input("pause stdout unavailable".into()))?;
-        let mut lease = Self { child, input };
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut lines = std::io::BufReader::new(output).lines();
-            let ready = lines
-                .next()
-                .is_some_and(|line| line.is_ok_and(|s| s == "AUTOGUI_PAUSE_READY"));
-            let _ = send.send(ready);
-            for line in lines {
-                if let Err(e) = line {
-                    eprintln!("pause helper output: {e}");
-                    break;
-                }
-            }
-        });
-        if receive
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or(false)
-            && lease.child.try_wait()?.is_none()
-        {
-            Ok(lease)
-        } else {
-            Err(Error::Input(
-                "pause helper did not start; see stderr and screensaver status".into(),
-            ))
-        }
-    }
-}
-impl Drop for PauseLease {
-    fn drop(&mut self) {
-        drop(self.input.take());
-        let start = Instant::now();
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        eprintln!(
-                            "pause helper failed; run screensaver resume after unlocking Windows"
-                        );
-                    }
-                    break;
-                }
-                Ok(None) if start.elapsed() < Duration::from_secs(5) => {
-                    std::thread::sleep(Duration::from_millis(25))
-                }
-                _ => {
-                    eprintln!("pause helper is still restoring; recovery journal is preserved");
-                    break;
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mcp::errors::{describe, report};
+    use crate::mcp::keyboard::validate_keys;
+    use autogui::{Point, Screenshot};
+
+    #[test]
+    fn depth_guard_restores_depth_after_panic() {
+        let mut s = Session::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut outer = DepthGuard::enter(&mut s);
+            assert_eq!(outer.depth, 1);
+            let inner = DepthGuard::enter(&mut outer);
+            assert_eq!(inner.depth, 2);
+            panic!("tool panicked inside a run step");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(s.depth, 0, "unwinding must restore the depth");
+        // A later top-level call is not misjudged as a `run` step.
+        assert!(s.call("bogus_tool", json!({}), &|| Ok(())).is_err());
+        assert_eq!(s.depth, 0);
+        assert_eq!(DepthGuard::enter(&mut s).depth, 1);
+        assert_eq!(s.depth, 0);
+    }
 
     fn session() -> Session {
         Session {
@@ -1869,130 +872,5 @@ mod tests {
         assert!(!e.message.contains("input backend") && !e.message.contains("io:"));
         assert!(e.hint.contains("inputSchema"));
         assert!(s.gui.is_none());
-    }
-
-    /// A synthetic 1920x1080 desktop: flat panels, a gradient title bar,
-    /// dense "text" rows and a noisy photo-like quarter, roughly like real
-    /// screen content.
-    fn synthetic_frame(width: u32, height: u32) -> Screenshot {
-        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
-        let mut seed = 0x2545_f491_u32;
-        for y in 0..height {
-            for x in 0..width {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let noise = (seed >> 28) as u8;
-                let px = if x >= width / 2 && y >= height / 2 {
-                    [
-                        ((x * 200 / width) as u8).wrapping_add(noise),
-                        ((y * 200 / height) as u8).wrapping_add(noise),
-                        120u8.wrapping_add(noise),
-                    ]
-                } else if y < 32 {
-                    [(x * 255 / width) as u8, 80, 160]
-                } else if (y / 18) % 3 == 0 && (x / 7 + y) % 5 < 2 && x % 600 < 520 {
-                    [20, 20, 20]
-                } else if x < 280 {
-                    [243, 243, 243]
-                } else {
-                    [255, 255, 255]
-                };
-                pixels.extend_from_slice(&px);
-            }
-        }
-        Screenshot {
-            width,
-            height,
-            pixels,
-        }
-    }
-
-    #[test]
-    fn png_result_is_lossless_and_structured() {
-        let frame = synthetic_frame(64, 48);
-        let r = png(frame.clone(), json!({"capture_id":"c1"})).unwrap();
-        assert_eq!(r["structuredContent"], json!({"capture_id":"c1"}));
-        assert_eq!(r["content"][1]["mimeType"], "image/png");
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(r["content"][1]["data"].as_str().unwrap())
-            .unwrap();
-        let decoded = image::load_from_memory(&data).unwrap().to_rgb8();
-        assert_eq!(decoded.into_raw(), frame.pixels);
-        let mut bad = frame;
-        bad.pixels.pop();
-        assert!(png(bad, json!({})).is_err());
-    }
-
-    #[test]
-    fn max_width_downscales_only_wider_frames_and_rejects_bad_values() {
-        let frame = synthetic_frame(1000, 601);
-        assert_eq!(agent_image(&frame, None).unwrap(), frame);
-        assert_eq!(agent_image(&frame, Some(1000)).unwrap(), frame);
-        assert_eq!(agent_image(&frame, Some(4096)).unwrap(), frame);
-        let small = agent_image(&frame, Some(500)).unwrap();
-        assert_eq!((small.width, small.height), (500, 301));
-        assert_eq!(small.pixels.len(), 500 * 301 * 3);
-        for bad in [0, 255, 16_385] {
-            assert!(matches!(
-                agent_image(&frame, Some(bad)),
-                Err(Error::InvalidArgument(_))
-            ));
-            assert!(check_max_width(Some(bad)).is_err());
-        }
-        assert!(check_max_width(None).is_ok());
-        let mut metadata = json!({});
-        image_metadata(&mut metadata, &small, Rect::new(0, 0, 1000, 601));
-        assert_eq!(metadata["image"], json!({"width":500,"height":301}));
-        assert_eq!(metadata["scale"], json!(0.5));
-    }
-
-    /// cargo test --release -p autogui-control-core png_encode_bench -- --ignored --nocapture
-    #[test]
-    #[ignore = "benchmark; run in release"]
-    fn png_encode_bench() {
-        use image::codecs::png::{CompressionType, FilterType};
-        let frame = synthetic_frame(1920, 1080);
-        let time = |label: &str, encode: &dyn Fn() -> usize| {
-            let start = Instant::now();
-            let mut bytes = 0;
-            for _ in 0..5 {
-                bytes = encode();
-            }
-            println!(
-                "{label}: {:.1} ms, {bytes} bytes",
-                start.elapsed().as_secs_f64() * 1000.0 / 5.0
-            );
-        };
-        time("write_to (previous)", &|| {
-            let rgb =
-                image::RgbImage::from_raw(frame.width, frame.height, frame.pixels.clone()).unwrap();
-            let mut bytes = std::io::Cursor::new(Vec::new());
-            rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-            bytes.into_inner().len()
-        });
-        for (label, level, filter) in [
-            ("fast/adaptive", CompressionType::Fast, FilterType::Adaptive),
-            ("fast/sub", CompressionType::Fast, FilterType::Sub),
-            (
-                "level1/sub (used)",
-                CompressionType::Level(1),
-                FilterType::Sub,
-            ),
-            (
-                "level1/adaptive",
-                CompressionType::Level(1),
-                FilterType::Adaptive,
-            ),
-            (
-                "default/adaptive",
-                CompressionType::Default,
-                FilterType::Adaptive,
-            ),
-        ] {
-            time(label, &|| {
-                encode_png(frame.width, frame.height, &frame.pixels, level, filter)
-                    .unwrap()
-                    .len()
-            });
-        }
     }
 }

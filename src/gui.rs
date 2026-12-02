@@ -60,13 +60,17 @@ impl AutoGui {
         self.raise_image_not_found = yes;
     }
 
-    /// Checks the emergency stop chord (Ctrl+Alt+F12) first, then the corner fail-safe.
-    pub(crate) fn before_action(&self) -> Result<()> {
-        if self.settings.stop_key && crate::stop::chord_down() {
-            return Err(crate::error::Error::Stopped);
-        }
+    /// Shared safety check for every guarded path: the emergency stop chord
+    /// (Ctrl+Alt+F12, SPEC section 19) first, then the corner fail-safe.
+    pub(crate) fn safety_check(&self) -> Result<()> {
+        check_stop_key(self.settings.stop_key)?;
         let pos = self.backend.mouse_pos()?;
         failsafe::check(&self.settings, pos)
+    }
+
+    /// Checks the emergency stop chord (Ctrl+Alt+F12) first, then the corner fail-safe.
+    pub(crate) fn before_action(&self) -> Result<()> {
+        self.safety_check()
     }
 
     pub(crate) fn wait_input_interval(&self, interval: Duration) -> Result<()> {
@@ -79,8 +83,7 @@ impl AutoGui {
     }
 
     pub(crate) fn after_write(&mut self) -> Result<()> {
-        let pos = self.backend.mouse_pos()?;
-        failsafe::check(&self.settings, pos)?;
+        self.safety_check()?;
         if !self.settings.pause.is_zero() {
             thread::sleep(self.settings.pause);
         }
@@ -91,19 +94,32 @@ impl AutoGui {
     }
 
     pub(crate) fn before_read_heavy(&self) -> Result<()> {
-        let pos = self.backend.mouse_pos()?;
-        failsafe::check(&self.settings, pos)
+        self.safety_check()
     }
 
     pub(crate) fn after_read_heavy(&self) -> Result<()> {
-        let pos = self.backend.mouse_pos()?;
-        failsafe::check(&self.settings, pos)?;
+        self.safety_check()?;
         if !self.settings.pause.is_zero() {
             thread::sleep(self.settings.pause);
         }
         if cfg!(target_os = "macos") && !self.settings.darwin_catch_up.is_zero() {
             thread::sleep(self.settings.darwin_catch_up);
         }
+        Ok(())
+    }
+}
+
+/// Returns `Error::Stopped` while the emergency stop chord (Ctrl+Alt+F12) is
+/// held and `enabled` (`Settings::stop_key`) is set. Shared by `AutoGui` and
+/// `Window` so every guarded path reports the same error.
+pub(crate) fn check_stop_key(enabled: bool) -> Result<()> {
+    check_stop_with(enabled, crate::stop::chord_down)
+}
+
+fn check_stop_with(enabled: bool, chord_down: impl FnOnce() -> bool) -> Result<()> {
+    if enabled && chord_down() {
+        Err(crate::error::Error::Stopped)
+    } else {
         Ok(())
     }
 }
@@ -344,5 +360,32 @@ mod tests {
     fn pixel_tolerance_via_types() {
         assert!(Rgb::new(10, 10, 10).matches(Rgb::new(12, 8, 10), 2));
         assert!(!Rgb::new(10, 10, 10).matches(Rgb::new(12, 8, 10), 1));
+    }
+
+    #[test]
+    fn stop_key_check_logic() {
+        assert!(matches!(
+            check_stop_with(true, || true),
+            Err(Error::Stopped)
+        ));
+        assert!(check_stop_with(true, || false).is_ok());
+        // Disabled stop key never polls the keyboard.
+        assert!(check_stop_with(false, || panic!("chord polled while disabled")).is_ok());
+    }
+
+    #[test]
+    fn safety_check_covers_failsafe_on_read_and_write_paths() {
+        let fake = FakeBackend::new(100, 50);
+        let mut g = AutoGui::with_fake(fake);
+        g.settings_mut().pause = Duration::ZERO;
+        g.settings_mut().failsafe = true;
+        // Disabled so a chord physically held during the test run cannot flip the result.
+        g.settings_mut().stop_key = false;
+        g.settings_mut().failsafe_points = vec![Point::new(50, 25)];
+        assert!(matches!(g.before_read_heavy(), Err(Error::FailSafe(_))));
+        assert!(matches!(g.after_read_heavy(), Err(Error::FailSafe(_))));
+        assert!(matches!(g.after_write(), Err(Error::FailSafe(_))));
+        g.settings_mut().failsafe = false;
+        assert!(g.safety_check().is_ok());
     }
 }

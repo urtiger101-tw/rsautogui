@@ -258,11 +258,14 @@ pub(crate) fn launch_with(l: &Launch, allowed: bool) -> Result<u32> {
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+
+    /// ERROR_INSUFFICIENT_BUFFER, defined locally to avoid a feature dependency.
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     pub(super) fn process_info(hwnd: isize) -> Option<(u32, String)> {
         let mut pid = 0u32;
@@ -276,15 +279,25 @@ mod imp {
         if handle.is_null() {
             return None;
         }
-        let mut buf = vec![0u16; 32768];
-        let mut len = buf.len() as u32;
-        // SAFETY: buf holds len u16 elements and len is updated on success.
-        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        let mut stack = [0u16; 512];
+        let mut len = stack.len() as u32;
+        // SAFETY: stack holds len u16 elements and len is updated on success.
+        let mut ok = unsafe { QueryFullProcessImageNameW(handle, 0, stack.as_mut_ptr(), &mut len) };
+        // SAFETY: reads the calling thread's last-error value; no pointers involved.
+        let too_small = ok == 0 && unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER;
+        let mut heap: Vec<u16> = Vec::new();
+        if too_small {
+            heap.resize(32768, 0);
+            len = heap.len() as u32;
+            // SAFETY: heap holds len u16 elements and len is updated on success.
+            ok = unsafe { QueryFullProcessImageNameW(handle, 0, heap.as_mut_ptr(), &mut len) };
+        }
         // SAFETY: handle came from OpenProcess and is closed exactly once.
         unsafe { CloseHandle(handle) };
         if ok == 0 || len == 0 {
             return None;
         }
+        let buf: &[u16] = if too_small { &heap } else { &stack };
         Some((pid, String::from_utf16_lossy(&buf[..len as usize])))
     }
 

@@ -237,6 +237,8 @@ impl Engine {
             let walked = walk_for(com, hwnd, limit, &selector, token)?;
             let (node, element, password) = walked.pick(&selector)?;
             require_value(node)?;
+            // SAFETY: `element` is a live COM interface from the cached walk on this worker thread, which initialised COM as an MTA;
+            // the BSTR passed to SetValue is owned and valid for the call.
             unsafe {
                 let pattern: IUIAutomationValuePattern = element
                     .GetCurrentPatternAs(UIA_ValuePatternId)
@@ -290,6 +292,8 @@ struct Apartment;
 
 impl Drop for Apartment {
     fn drop(&mut self) {
+        // SAFETY: Apartment is only created after a successful CoInitializeEx on this worker thread and is dropped on that same
+        // thread, so this balances exactly one initialisation.
         unsafe { CoUninitialize() };
     }
 }
@@ -298,6 +302,8 @@ fn worker(inbox: mpsc::Receiver<Job>, ready: mpsc::SyncSender<Result<()>>) {
     // Physical pixels for BoundingRectangle, like window rects. This thread
     // is ours, so the guard simply lives as long as the worker.
     let _dpi = crate::dpi::DpiGuard::enter().ok();
+    // SAFETY: Called on the worker thread that owns the apartment, with no reserved pointer (None) as required; the result
+    // is checked and Apartment later balances a success with CoUninitialize.
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if hr.is_err() {
         let _ = ready.send(Err(Error::Uia(format!(
@@ -353,6 +359,8 @@ const PROPERTIES: [UIA_PROPERTY_ID; 16] = [
 
 impl Com {
     fn new() -> Result<Self> {
+        // SAFETY: COM was initialised on this thread in `worker` before `Com::new` runs; CoCreateInstance receives static CLSID
+        // references and no outer aggregate, and the returned interfaces are owned smart pointers.
         unsafe {
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
@@ -381,6 +389,8 @@ fn cache_request(
     automation: &IUIAutomation,
     scope: TreeScope,
 ) -> Result<IUIAutomationCacheRequest> {
+    // SAFETY: `automation` is a live IUIAutomation owned by `Com` on the COM-initialised worker thread; every call returns
+    // owned interface pointers or errors, and no raw pointers are passed in.
     unsafe {
         let condition = automation
             .ControlViewCondition()
@@ -432,6 +442,7 @@ struct Variant(VARIANT);
 
 impl Variant {
     fn bool(&self) -> bool {
+        // SAFETY: `self.0` is a VARIANT owned by this wrapper; `vt` is checked to be VT_BOOL before the `boolVal` union field is read.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
             inner.vt == VT_BOOL && inner.Anonymous.boolVal.0 != 0
@@ -439,6 +450,10 @@ impl Variant {
     }
     /// A one-dimensional `VT_ARRAY | VT_I4` (RuntimeId), else empty.
     fn i32_array(&self) -> Vec<i32> {
+        // SAFETY: `self.0` is an initialised VARIANT owned by this wrapper; `vt` is checked to be VT_ARRAY|VT_I4 before `parray` is
+        // used, and the SAFEARRAY pointer is null-checked. Dimension count, element size, and data pointer are validated
+        // and the count bounded, so `from_raw_parts` reads `count` i32 values inside the array, which the VARIANT keeps
+        // alive until it is cleared on drop.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
             if inner.vt != VARENUM(VT_ARRAY.0 | VT_I4.0) {
@@ -457,6 +472,8 @@ impl Variant {
         }
     }
     fn string(&self) -> Option<String> {
+        // SAFETY: `self.0` is an initialised VARIANT owned by this wrapper; `vt` is checked to be VT_BSTR before `bstrVal` is read,
+        // and the BSTR is only borrowed to be copied into a String.
         unsafe {
             let inner = &self.0.Anonymous.Anonymous;
             (inner.vt == VT_BSTR).then(|| inner.Anonymous.bstrVal.to_string())
@@ -466,6 +483,8 @@ impl Variant {
 
 impl Drop for Variant {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a VARIANT exclusively owned by this wrapper, being dropped; VariantClear frees any owned payload and
+        // leaves it VT_EMPTY, so it is never cleared twice.
         unsafe {
             let _ = VariantClear(&mut self.0);
         }
@@ -473,6 +492,8 @@ impl Drop for Variant {
 }
 
 fn cached(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> Option<Variant> {
+    // SAFETY: `element` is a live IUIAutomationElement on the COM-initialised worker thread; the property was requested in
+    // the element's cache request, and the returned VARIANT is wrapped so it is cleared on drop.
     unsafe { element.GetCachedPropertyValue(property) }
         .ok()
         .map(Variant)
@@ -484,6 +505,8 @@ fn cached_bool(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> boo
 
 /// The node for a cached element, and whether it is a password field.
 fn read_node(element: &IUIAutomationElement, index: usize, depth: usize) -> (UiNode, bool) {
+    // SAFETY: All calls are on live cached IUIAutomationElement interfaces from this COM-initialised worker thread; returned
+    // BSTRs and VARIANTs are owned and released by their wrappers, and no raw pointers are passed in.
     unsafe {
         let control = element.CachedControlType().map(|c| c.0).unwrap_or(0);
         let name = element
@@ -561,6 +584,8 @@ fn read_node(element: &IUIAutomationElement, index: usize, depth: usize) -> (UiN
 
 /// Control-view children of `element`, each with cached properties.
 fn children(com: &Com, element: &IUIAutomationElement) -> Result<Vec<IUIAutomationElement>> {
+    // SAFETY: `element` and `com.children` are live COM objects on the COM-initialised worker thread; the returned array is
+    // owned, and its indices are bounded by its Length before each GetElement call.
     unsafe {
         let updated = element
             .BuildUpdatedCache(&com.children)
@@ -623,6 +648,8 @@ fn walk(
         stop.is_some_and(|id| walked.nodes.last().is_some_and(|n| n.runtime_id == id))
     };
     let started = Instant::now();
+    // SAFETY: `com.automation` is live on the COM-initialised worker thread, and the HWND is only an opaque window handle
+    // value; UIA validates it and returns an error for stale handles, mapped to WindowNotFound below.
     let root = unsafe {
         com.automation
             .ElementFromHandleBuildCache(HWND(hwnd as *mut core::ffi::c_void), &com.props)
@@ -688,8 +715,12 @@ fn perform(element: &IUIAutomationElement, action: UiAction) -> Result<()> {
         id: UIA_PATTERN_ID,
         name: &str,
     ) -> Result<T> {
+        // SAFETY: `element` is a live IUIAutomationElement used on the COM-initialised worker thread; GetCurrentPatternAs queries
+        // an interface by id and returns an owned interface or an error.
         unsafe { element.GetCurrentPatternAs::<T>(id) }.map_err(|e| com_error(name, &e))
     }
+    // SAFETY: `element` is a live COM interface on the COM-initialised worker thread, and each pattern interface obtained
+    // from it is owned and only used within this block while its call arguments are valid.
     unsafe {
         match action {
             UiAction::Invoke => pattern::<IUIAutomationInvokePattern>(
@@ -785,6 +816,8 @@ mod tests {
     #[test]
     fn variant_reads_bool_and_string() {
         let mut v = VARIANT::default();
+        // SAFETY: Test-only: `v` is a default (VT_EMPTY) VARIANT owned locally and mutated through an exclusive reference, so
+        // setting `vt` and the matching `boolVal` union field keeps the VARIANT consistent for later reads.
         unsafe {
             let inner = &mut *v.Anonymous.Anonymous;
             inner.vt = VT_BOOL;

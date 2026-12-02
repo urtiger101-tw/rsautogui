@@ -28,7 +28,8 @@ pub(crate) fn exit_code(error: &Error) -> i32 {
         | Error::Input(_)
         | Error::Screenshot(_)
         | Error::Clipboard(_)
-        | Error::Uia(_) => FAILED,
+        | Error::Uia(_)
+        | _ => FAILED,
     }
 }
 
@@ -50,7 +51,8 @@ pub(crate) fn kind(error: &Error) -> &'static str {
         | Error::Input(_)
         | Error::Screenshot(_)
         | Error::Clipboard(_)
-        | Error::Uia(_) => "failed",
+        | Error::Uia(_)
+        | _ => "failed",
     }
 }
 

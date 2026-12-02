@@ -130,6 +130,12 @@ pub fn report(error: &Error) -> ToolError {
                 .with_retryable(m.ends_with("retry") || m.contains("; retry "));
         }
         Error::Io(e) => return ToolError::from_io(e).with_message(message),
+        // `Error` is non_exhaustive: a variant added later is an internal failure
+        // until it gets its own mapping.
+        _ => (
+            ErrorCode::Internal,
+            "unexpected failure; re-observe before retrying",
+        ),
     };
     ToolError::new(code, message).with_hint(hint)
 }

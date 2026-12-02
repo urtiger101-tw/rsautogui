@@ -34,12 +34,15 @@ pub unsafe extern "C" fn autogui_call_json(
         return 1;
     }
     let result = std::panic::catch_unwind(|| {
+        // SAFETY: `input` is non-null (checked above) and the caller guarantees `len`
+        // readable bytes for this call.
         let bytes = unsafe { std::slice::from_raw_parts(input, len) };
         let request: Value = serde_json::from_slice(bytes).map_err(std::io::Error::other)?;
         let name = request["name"]
             .as_str()
             .ok_or_else(|| std::io::Error::other("missing name"))?;
         let check = || {
+            // SAFETY: the caller guarantees `check`/`context` stay valid for this call.
             if unsafe { check(context) } {
                 Ok(())
             } else {
@@ -55,6 +58,7 @@ pub unsafe extern "C" fn autogui_call_json(
             Err(e) => app::mcp::errors::result(&e),
         };
         let bytes = serde_json::to_vec(&value).map_err(std::io::Error::other)?;
+        // SAFETY: `bytes` is live for the call; the caller guarantees `reply`/`context`.
         unsafe { reply(context, bytes.as_ptr(), bytes.len()) };
         Ok::<(), std::io::Error>(())
     });

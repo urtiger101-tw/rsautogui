@@ -15,6 +15,8 @@ impl DpiGuard {
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
         };
         let previous =
+            // SAFETY: SetThreadDpiAwarenessContext takes a plain context constant and only changes the calling thread's state; the
+            // returned previous context is validated below and restored on drop on this same thread.
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if previous.is_null() {
             return Err(crate::error::Error::Input(format!(
@@ -32,6 +34,8 @@ impl DpiGuard {
 #[cfg(windows)]
 impl Drop for DpiGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.previous` was returned by SetThreadDpiAwarenessContext on this thread, and DpiGuard is !Send (Rc marker),
+        // so the restore runs on the same thread that set it.
         unsafe {
             windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.previous);
         }
@@ -46,7 +50,10 @@ pub(crate) fn cursor_position() -> Result<crate::types::Point> {
     };
     let _dpi = DpiGuard::enter()?;
     let mut point = POINT::default();
+    // SAFETY: `point` is a valid, writable POINT on the stack that outlives the call.
     if unsafe { GetCursorPos(&mut point) } == 0 {
+        // SAFETY: GetLastError only reads the calling thread's last-error value; no pointers are involved and it is read
+        // immediately after the failing call.
         let code = unsafe { GetLastError() };
         return if code == 5 {
             Err(crate::error::Error::PermissionDenied(
@@ -79,6 +86,8 @@ mod tests {
 
     #[test]
     fn nested_scopes_restore_the_callers_dpi_context() {
+        // SAFETY: Test-only: SetThreadDpiAwarenessContext with a documented constant affects just this test thread, and the
+        // returned previous context is restored by the guard created right after.
         let original = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
         assert!(!original.is_null());
         let _restore = DpiGuard {
@@ -90,6 +99,8 @@ mod tests {
             {
                 let _inner = DpiGuard::enter().unwrap();
                 assert_ne!(
+                    // SAFETY: Plain FFI query of this thread's DPI context; both arguments are valid context values/constants and no
+                    // pointers are involved.
                     unsafe {
                         AreDpiAwarenessContextsEqual(
                             GetThreadDpiAwarenessContext(),
@@ -100,6 +111,8 @@ mod tests {
                 );
             }
             assert_ne!(
+                // SAFETY: Plain FFI query of this thread's DPI context; both arguments are valid context values/constants and no
+                // pointers are involved.
                 unsafe {
                     AreDpiAwarenessContextsEqual(
                         GetThreadDpiAwarenessContext(),
@@ -110,6 +123,8 @@ mod tests {
             );
         }
         assert_ne!(
+            // SAFETY: Plain FFI query of this thread's DPI context; both arguments are valid context values/constants and no
+            // pointers are involved.
             unsafe {
                 AreDpiAwarenessContextsEqual(
                     GetThreadDpiAwarenessContext(),

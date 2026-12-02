@@ -1,6 +1,7 @@
 use std::io;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("fail-safe triggered at corner {0:?}")]
     FailSafe(crate::types::Point),

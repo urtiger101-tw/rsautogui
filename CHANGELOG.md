@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Emergency stop coverage**: Ctrl+Alt+F12 is now checked on every guarded `AutoGui` path (`after_write`, read-heavy before/after), not only before an action. `Window` operations (`activate`, `move_to`, `resize_to`, `close`, …) and their up-to-500 ms state wait now honour `Settings::stop_key` too and return `Error::Stopped`. The corner fail-safe is unchanged.
+- **Launcher/runtime boundary**: the launcher's `check` and `reply` callbacks catch panics instead of unwinding into `autogui_runtime.dll` (a panicking check cancels the call). A runtime reply over 20 MiB now reports that the limit was exceeded instead of "Runtime returned no response". `doctor`'s ABI probe frees the DLL it loads, and a failed load or ABI mismatch no longer leaks a module reference.
+- **MCP session depth**: the nesting counter is restored by a `Drop` guard, so a panic inside a tool no longer leaves later calls treated as `run` steps.
+- **Clipboard**: `get_text` opens the clipboard before testing for text, so another program clearing it in between yields `Ok(None)` instead of a `GetClipboardData` error. The global lock is released by a guard on every path.
+- `Screenshot::region` and `Screenshot::save` return `InvalidArgument` for a pixel buffer whose length does not match its dimensions instead of panicking.
+
+### Changed
+
+- **Breaking (library)**: `autogui::Error` is `#[non_exhaustive]`; downstream `match`es need a wildcard arm.
+- **Smaller dependency tree**: `image` is built with only `png`, `jpeg` and `bmp`. `Cargo.lock` drops 71 packages (357 → 286), including `rav1e`, `exr`, `tiff`, `gif`, `image-webp` and `rayon`. `Screenshot::load`/`save` no longer handle other formats (PPM loading is built in and unaffected).
+- **Fewer copies and calls**: `Screenshot::save` writes the borrowed buffer, `Screenshot::region` copies row slices, and primary-screen capture drops alpha in place (one full-frame allocation less each). `get_all_windows` no longer re-enters the DPI context per window. Window process-name lookup uses a 512-unit stack buffer with a heap fallback. MCP cancellation polling reads a per-request `AtomicBool` without taking a lock.
+- **Workspace**: version, edition, licence and shared dependency versions live in the root `[workspace.package]` / `[workspace.dependencies]`; `scripts/package.ps1` reads the version from there. Workspace lints enable `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and every `unsafe` block now carries a `// SAFETY:` comment.
+- The `app_control` example moved to `crates/control/examples/` (`cargo run -p autogui-control-core --example app_control`), removing the root crate's dev-dependency cycle.
+- Internal: `mcp/session.rs` is split into `capture`, `window`, `screensaver`, `pointer`, `keyboard` and `locate` modules, and the launcher's `doctor.rs` into a `doctor/` module. No behaviour change.
+
 ## 0.3.1 — 2026-12-02
 
 ### Added

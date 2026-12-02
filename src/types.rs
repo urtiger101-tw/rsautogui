@@ -220,22 +220,59 @@ impl Screenshot {
             .ok_or(crate::error::Error::InvalidArgument(
                 "region does not intersect image",
             ))?;
-        let mut pixels = Vec::with_capacity(clipped.width as usize * clipped.height as usize * 3);
+        // `clipped` lies inside the image, so every row slice below is in bounds
+        // for a well-formed buffer; a malformed buffer yields an error, not a panic.
+        let row_bytes = (clipped.width as usize)
+            .checked_mul(3)
+            .ok_or(crate::error::Error::InvalidArgument("region is too large"))?;
+        let stride =
+            (self.width as usize)
+                .checked_mul(3)
+                .ok_or(crate::error::Error::InvalidArgument(
+                    "image width is too large",
+                ))?;
+        let left_bytes = (clipped.left as usize)
+            .checked_mul(3)
+            .ok_or(crate::error::Error::InvalidArgument("region is too large"))?;
+        let total = row_bytes
+            .checked_mul(clipped.height as usize)
+            .ok_or(crate::error::Error::InvalidArgument("region is too large"))?;
+        let mut pixels = Vec::with_capacity(total);
         for y in clipped.top..clipped.bottom() {
-            for x in clipped.left..clipped.right() {
-                let pixel = self.get_pixel(x, y)?;
-                pixels.extend_from_slice(&[pixel.r, pixel.g, pixel.b]);
-            }
+            let start = (y as usize)
+                .checked_mul(stride)
+                .and_then(|row| row.checked_add(left_bytes))
+                .ok_or(crate::error::Error::InvalidArgument("pixel index overflow"))?;
+            let end = start
+                .checked_add(row_bytes)
+                .ok_or(crate::error::Error::InvalidArgument("pixel index overflow"))?;
+            let row = self
+                .pixels
+                .get(start..end)
+                .ok_or(crate::error::Error::InvalidArgument("invalid pixel buffer"))?;
+            pixels.extend_from_slice(row);
         }
         Screenshot::new(clipped.width as u32, clipped.height as u32, pixels)
     }
 
     pub fn save<P: AsRef<std::path::Path>>(&self, path: P) -> crate::error::Result<()> {
-        let image = image::RgbImage::from_raw(self.width, self.height, self.pixels.clone())
+        // Validate the buffer against the dimensions before borrowing it, so a
+        // malformed Screenshot is reported instead of reaching the encoder.
+        let need = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
             .ok_or(crate::error::Error::InvalidArgument("invalid pixel buffer"))?;
-        image
-            .save(path)
-            .map_err(|error| crate::error::Error::Screenshot(error.to_string()))
+        if self.pixels.len() != need {
+            return Err(crate::error::Error::InvalidArgument("invalid pixel buffer"));
+        }
+        image::save_buffer(
+            path,
+            &self.pixels,
+            self.width,
+            self.height,
+            image::ColorType::Rgb8,
+        )
+        .map_err(|error| crate::error::Error::Screenshot(error.to_string()))
     }
 
     pub fn load<P: AsRef<std::path::Path>>(path: P) -> crate::error::Result<Self> {
@@ -330,5 +367,87 @@ mod tests {
         let cropped = screenshot.region(Rect::new(-1, 1, 3, 5)).unwrap();
         assert_eq!((cropped.width, cropped.height), (2, 2));
         assert_eq!(cropped.get_pixel(1, 1).unwrap(), Rgb::new(1, 2, 3));
+    }
+
+    fn gradient(width: u32, height: u32) -> Screenshot {
+        let mut shot = Screenshot::solid(width, height, Rgb::new(0, 0, 0));
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let color = Rgb::new((x * 17 + y) as u8, (y * 31 + x * 3) as u8, (x ^ y) as u8);
+                shot.set_pixel(x, y, color).unwrap();
+            }
+        }
+        shot
+    }
+
+    /// The original per-pixel implementation, kept as the reference result.
+    fn region_per_pixel(shot: &Screenshot, rect: Rect) -> Screenshot {
+        let bounds = Rect::new(0, 0, shot.width as i32, shot.height as i32);
+        let clipped = rect.intersect(&bounds).unwrap();
+        let mut pixels = Vec::new();
+        for y in clipped.top..clipped.bottom() {
+            for x in clipped.left..clipped.right() {
+                let p = shot.get_pixel(x, y).unwrap();
+                pixels.extend_from_slice(&[p.r, p.g, p.b]);
+            }
+        }
+        Screenshot::new(clipped.width as u32, clipped.height as u32, pixels).unwrap()
+    }
+
+    #[test]
+    fn region_matches_per_pixel_copy() {
+        let shot = gradient(7, 5);
+        for rect in [
+            Rect::new(0, 0, 7, 5),
+            Rect::new(2, 1, 3, 2),
+            Rect::new(-3, -2, 6, 4),
+            Rect::new(5, 3, 10, 10),
+            Rect::new(6, 4, 1, 1),
+        ] {
+            assert_eq!(shot.region(rect).unwrap(), region_per_pixel(&shot, rect));
+        }
+    }
+
+    #[test]
+    fn region_rejects_disjoint_and_zero_size_rects() {
+        let shot = gradient(4, 3);
+        for rect in [
+            Rect::new(4, 0, 2, 2),
+            Rect::new(-5, -5, 5, 5),
+            Rect::new(1, 1, 0, 2),
+            Rect::new(1, 1, 2, 0),
+            Rect::new(1, 1, -2, 2),
+        ] {
+            assert!(matches!(
+                shot.region(rect),
+                Err(crate::error::Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn region_on_malformed_buffer_errors_without_panic() {
+        let shot = Screenshot {
+            width: 4,
+            height: 3,
+            pixels: vec![0; 5],
+        };
+        assert!(shot.region(Rect::new(0, 0, 4, 3)).is_err());
+    }
+
+    #[test]
+    fn save_rejects_malformed_buffer() {
+        let shot = Screenshot {
+            width: 4,
+            height: 3,
+            pixels: vec![0; 5],
+        };
+        let path =
+            std::env::temp_dir().join(format!("autogui-malformed-{}.png", std::process::id()));
+        assert!(matches!(
+            shot.save(&path),
+            Err(crate::error::Error::InvalidArgument(_))
+        ));
+        assert!(!path.exists());
     }
 }
