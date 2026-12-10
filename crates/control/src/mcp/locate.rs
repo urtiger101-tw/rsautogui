@@ -67,6 +67,7 @@ pub(super) fn call(
     let window = session.target(&a.target)?;
     check()?;
     window.activate()?;
+    let show = session.marker_on();
     let gui = session.gui()?;
     let (found, bounds) = locate_target(
         gui,
@@ -78,6 +79,14 @@ pub(super) fn call(
         check,
     )?;
     let point = autogui::center(found);
+    let mark = || {
+        if show {
+            crate::overlay::mark(
+                crate::marker::Marker::at(point, crate::marker::CLICK_IMAGE).with_rect(found),
+                crate::marker::TTL,
+            );
+        }
+    };
     if name == "click_image" {
         let frame = capture_region(gui, display.as_ref(), found)?;
         gui.locate(
@@ -103,8 +112,10 @@ pub(super) fn call(
                     "target or cursor moved before click; retry recognition",
                 ));
             }
+            mark();
             gui.click()?;
         } else {
+            mark();
             gui.click_xy(point.x, point.y)?;
         }
     }

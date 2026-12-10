@@ -39,6 +39,10 @@ UI Automation（UIA）讀取 App 自己公開的無障礙樹：每個按鈕、�
 
 依序使用 Invoke、Toggle、SelectionItem、ExpandCollapse（展開）pattern；這些都不移動滑鼠、不需要前景。元素沒有任何 pattern 時，才會啟用視窗、重新解析元素，確認元素可見、啟用、中心點在視窗內並且視窗仍在前景後，於中心點送出真實左鍵點擊。`click` 強制真實點擊；指定 pattern 但元素不支援時回 `invalid_argument`。
 
+## Set-of-Mark（`capture {marks:true}`）
+
+畫面辨識也能借用 UIA 樹：`capture {target, marks:true}` 先取 UIA 快照（500 節點、深度 20），在**回傳影像**上為 enabled、可見、可操作的元素畫編號方框，並回傳 `marks[]`：`mark`（編號）、`element`（`e<generation>-<index>`，可直接給 `ui_click`／`ui_set_value`）、`role`、`name`（最多 80 字元，不可信）、`x,y`（影像座標，可給 `click_at`）與 `rect`（桌面像素）。最多 255 個，超過時 `marks_truncated:true`。標記擷取與 `ui_snapshot` 一樣開新的 ref generation，舊 ref 失效。方框只畫在回傳影像，內部驗證用的原圖不變。可搭配 `format:"jpeg"`、`quality`（1–100，預設 75）與 `max_width` 縮小影像。伺服器不呼叫任何模型；讓小型快速模型只回答「點哪個編號」的流程屬客戶端，見 `skills/autogui-control/SKILL.md`。
+
 ## 限制
 
 - 一次走訪以廣度優先逐層進行，上限為 `max_nodes`（1..500，預設 150）與 `max_depth`（1..30，預設 12）；有 `query`／`role` 時最多走訪 1000 個元素再篩選。`truncated` 為 true 代表還有元素沒列出。`ui_wait` 每次輪詢最多看前 1000 個元素，`absent` 結果在 `truncated` 時可能遺漏更深的元素。

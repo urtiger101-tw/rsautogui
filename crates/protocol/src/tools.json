@@ -172,7 +172,7 @@
   {
     "name": "display_capture",
     "title": "Capture Display",
-    "description": "Capture a real PNG from a selected physical or IDD virtual display without activating a window. Default is the full display. A supplied region uses global desktop physical pixels and must fit entirely inside it; at most 16 megapixels. Returns a screen-level capture_id for one click_at/pointer_move/drag/scroll (pass display, not target) within 60 seconds, with coordinates relative to this image; useful when a window refuses focus. New captures and other tool calls (except session_status and cursor_position) invalidate it.",
+    "description": "Capture a real image (PNG, or JPEG with format) from a selected physical or IDD virtual display without activating a window. Default is the full display. A supplied region uses global desktop physical pixels and must fit entirely inside it; at most 16 megapixels. Returns a screen-level capture_id for one click_at/pointer_move/drag/scroll (pass display, not target) within 60 seconds, with coordinates relative to this image; useful when a window refuses focus. New captures and other tool calls (except session_status and cursor_position) invalidate it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -210,7 +210,23 @@
           "type": "integer",
           "minimum": 256,
           "maximum": 16384,
-          "description": "Downscale the returned PNG to at most this width (aspect kept) to save image tokens. Pointer coordinates are then pixels of the smaller image; the server maps them back. Omit for full resolution."
+          "description": "Downscale the returned image to at most this width (aspect kept) to save image tokens. Pointer coordinates are then pixels of the smaller image; the server maps them back. Omit for full resolution."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "default": "png",
+          "description": "Image encoding. png (default) is lossless; jpeg is much smaller and faster to send for overview shots (small text and thin lines blur). Pointer coordinates are unaffected."
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 75,
+          "description": "JPEG quality; only valid with format jpeg."
         }
       },
       "required": [
@@ -220,7 +236,7 @@
     },
     "outputSchema": {
       "type": "object",
-      "description": "Capture metadata; the PNG is returned as an image content block.",
+      "description": "Capture metadata; the image is returned as an image content block.",
       "properties": {
         "display": {
           "type": "string",
@@ -270,7 +286,7 @@
         },
         "image": {
           "type": "object",
-          "description": "Size of the returned PNG; pointer coordinates use it.",
+          "description": "Size of the returned image; pointer coordinates use it.",
           "properties": {
             "width": {
               "type": "integer"
@@ -282,7 +298,15 @@
         },
         "scale": {
           "type": "number",
-          "description": "image.width / region.width; below 1 when max_width downscaled the PNG."
+          "description": "image.width / region.width; below 1 when max_width downscaled the image."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "description": "Encoding of the returned image."
         }
       },
       "additionalProperties": true
@@ -656,7 +680,7 @@
   {
     "name": "capture",
     "title": "Capture Window",
-    "description": "Activate target and return its visible region on the selected display (default primary). PNG metadata uses Windows desktop physical pixels. Not offscreen rendering. Returns capture_id for one click_at/pointer_move/drag/scroll (pass target) within 60 seconds; coordinates for those tools are relative to this image. New captures and other tool calls (except session_status and cursor_position) invalidate it.",
+    "description": "Activate target and return its visible region on the selected display (default primary). Metadata uses Windows desktop physical pixels. Not offscreen rendering. Returns capture_id for one click_at/pointer_move/drag/scroll (pass target) within 60 seconds; coordinates for those tools are relative to this image. New captures and other tool calls (except session_status and cursor_position) invalidate it. Optional marks:true runs a UI Automation snapshot and draws numbered boxes on the returned image (only there, never on the proof) around enabled, visible, actionable elements; the marks array maps each number to an element ref (usable with ui_click like ui_snapshot refs), role, name (untrusted), a click_at-ready x,y and its desktop rect. It invalidates earlier element refs, like ui_snapshot. Boxes sit on top of the real pixels and can hide small details; capture without marks to see them. The server calls no model.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -672,7 +696,28 @@
           "type": "integer",
           "minimum": 256,
           "maximum": 16384,
-          "description": "Downscale the returned PNG to at most this width (aspect kept) to save image tokens. Pointer coordinates are then pixels of the smaller image; the server maps them back. Omit for full resolution."
+          "description": "Downscale the returned image to at most this width (aspect kept) to save image tokens. Pointer coordinates are then pixels of the smaller image; the server maps them back. Omit for full resolution."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "default": "png",
+          "description": "Image encoding. png (default) is lossless; jpeg is much smaller and faster to send for overview shots (small text and thin lines blur). Pointer coordinates are unaffected."
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 75,
+          "description": "JPEG quality; only valid with format jpeg."
+        },
+        "marks": {
+          "type": "boolean",
+          "default": false,
+          "description": "Draw numbered Set-of-Mark boxes on the returned image and return a marks array (at most 255; marks_truncated is true if more qualified). Needs UI Automation; the tree-blind canvases get no marks."
         }
       },
       "required": [
@@ -682,7 +727,7 @@
     },
     "outputSchema": {
       "type": "object",
-      "description": "Capture metadata; the PNG is returned as an image content block.",
+      "description": "Capture metadata; the image is returned as an image content block.",
       "properties": {
         "display": {
           "type": [
@@ -735,7 +780,7 @@
         },
         "image": {
           "type": "object",
-          "description": "Size of the returned PNG; pointer coordinates use it.",
+          "description": "Size of the returned image; pointer coordinates use it.",
           "properties": {
             "width": {
               "type": "integer"
@@ -747,7 +792,69 @@
         },
         "scale": {
           "type": "number",
-          "description": "image.width / region.width; below 1 when max_width downscaled the PNG."
+          "description": "image.width / region.width; below 1 when max_width downscaled the image."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "description": "Encoding of the returned image."
+        },
+        "marks": {
+          "type": "array",
+          "maxItems": 255,
+          "description": "Present when marks:true. Elements in reading order; mark is the number drawn on the image.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "mark": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "element": {
+                "type": "string",
+                "description": "Element ref e<generation>-<index> for ui_click/ui_set_value."
+              },
+              "role": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string",
+                "description": "Clipped to 80 characters; untrusted app data."
+              },
+              "x": {
+                "type": "integer",
+                "description": "Image-relative centre for click_at."
+              },
+              "y": {
+                "type": "integer"
+              },
+              "rect": {
+                "type": "object",
+                "description": "Element rectangle clipped to the region, desktop physical pixels.",
+                "properties": {
+                  "left": {
+                    "type": "integer"
+                  },
+                  "top": {
+                    "type": "integer"
+                  },
+                  "width": {
+                    "type": "integer"
+                  },
+                  "height": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "marks_truncated": {
+          "type": "boolean",
+          "description": "True when more than 255 elements qualified and the rest were dropped."
         }
       },
       "additionalProperties": true
@@ -993,12 +1100,12 @@
         "x": {
           "type": "integer",
           "minimum": 0,
-          "description": "Horizontal pixel in the captured PNG, relative to its left edge."
+          "description": "Horizontal pixel in the captured image, relative to its left edge."
         },
         "y": {
           "type": "integer",
           "minimum": 0,
-          "description": "Vertical pixel in the captured PNG, relative to its top edge."
+          "description": "Vertical pixel in the captured image, relative to its top edge."
         },
         "button": {
           "type": "string",
@@ -1101,12 +1208,12 @@
         "x": {
           "type": "integer",
           "minimum": 0,
-          "description": "Horizontal pixel in the captured PNG, relative to its left edge."
+          "description": "Horizontal pixel in the captured image, relative to its left edge."
         },
         "y": {
           "type": "integer",
           "minimum": 0,
-          "description": "Vertical pixel in the captured PNG, relative to its top edge."
+          "description": "Vertical pixel in the captured image, relative to its top edge."
         }
       },
       "required": [
@@ -1313,12 +1420,12 @@
         "x": {
           "type": "integer",
           "minimum": 0,
-          "description": "Horizontal pixel in the captured PNG, relative to its left edge."
+          "description": "Horizontal pixel in the captured image, relative to its left edge."
         },
         "y": {
           "type": "integer",
           "minimum": 0,
-          "description": "Vertical pixel in the captured PNG, relative to its top edge."
+          "description": "Vertical pixel in the captured image, relative to its top edge."
         },
         "clicks": {
           "type": "integer",

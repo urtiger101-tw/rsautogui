@@ -3,6 +3,7 @@
 use super::input::{drag_path, path_durations, sleep_sliced};
 use super::session::{Session, decode, text};
 use crate::cli::active;
+use crate::marker::{self, Marker};
 use autogui::{AutoGui, Display, Error, MouseButton, Point, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -258,6 +259,30 @@ fn failsafe(gui: &AutoGui) -> Result<()> {
     }
 }
 
+/// The action marker for `action` at the verified input `point`, and how
+/// long it stays. Drags show their mapped path for their duration.
+fn marker_for(action: &PointerAction, point: Point) -> (Marker, Duration) {
+    match action {
+        PointerAction::Click(button, clicks) => (
+            Marker::at(point, marker::click_label(*button, *clicks)),
+            marker::TTL,
+        ),
+        PointerAction::Scroll(clicks, horizontal) => (
+            Marker::at(point, marker::scroll_label(*clicks, *horizontal)),
+            marker::TTL,
+        ),
+        PointerAction::Move => (Marker::at(point, marker::MOVE), marker::TTL),
+        PointerAction::Drag(to, _, duration) => (
+            Marker::at(point, marker::DRAG).with_path(&[point, *to]),
+            marker::ttl(Some(*duration)),
+        ),
+        PointerAction::Path(points, _, duration) => (
+            Marker::at(point, marker::DRAG).with_path(points),
+            marker::ttl(Some(*duration)),
+        ),
+    }
+}
+
 /// Runs one capture-bound pointer tool.
 pub(super) fn call(
     session: &mut Session,
@@ -289,6 +314,7 @@ pub(super) fn call(
         .as_deref()
         .map(|key| session.display(key))
         .transpose()?;
+    let show = session.marker_on();
     let gui = session.gui()?;
     proof.verify(gui, window.as_ref(), display.as_ref(), point, check)?;
     if let PointerAction::Drag(to, _, _) = a.action {
@@ -311,6 +337,13 @@ pub(super) fn call(
         return Err(Error::InvalidArgument(
             "cursor moved before input; capture again",
         ));
+    }
+    // Commit point: every proof and cursor check passed and the first
+    // button or wheel event follows immediately. The marker window is
+    // click-through and excluded from capture, so it cannot affect them.
+    if show {
+        let (mark, ttl) = marker_for(&a.action, point);
+        crate::overlay::mark(mark, ttl);
     }
     let mut detail = json!({"target":a.target,"display":a.display,"capture_id":a.capture_id,"x":point.x,"y":point.y,"note":"input sent; capture again to verify and obtain a new single-use proof"});
     match a.action {
@@ -374,4 +407,37 @@ pub(super) fn call(
         }
     }
     Ok(text(detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_name_the_action_and_follow_drags() {
+        let at = Point::new(100, 200);
+        let (mark, ttl) = marker_for(&PointerAction::Click(MouseButton::Right, 1), at);
+        assert_eq!(
+            (mark.at, mark.label.as_str(), ttl),
+            (at, "right-click", marker::TTL)
+        );
+        assert!(mark.path.is_empty() && mark.rect.is_none());
+        let (mark, _) = marker_for(&PointerAction::Scroll(-3, false), at);
+        assert_eq!(mark.label, "scroll down 3");
+        let (mark, _) = marker_for(&PointerAction::Move, at);
+        assert_eq!(mark.label, "move");
+        let to = Point::new(300, 400);
+        let duration = Duration::from_millis(300);
+        let (mark, ttl) = marker_for(&PointerAction::Drag(to, MouseButton::Left, duration), at);
+        assert_eq!(mark.path, vec![at, to]);
+        assert_eq!(ttl, marker::ttl(Some(duration)));
+        let points: Vec<Point> = (0..200).map(|i| Point::new(i, i)).collect();
+        let (mark, ttl) = marker_for(
+            &PointerAction::Path(points.clone(), MouseButton::Left, Duration::from_secs(10)),
+            points[0],
+        );
+        assert_eq!(mark.path.len(), marker::MAX_PATH);
+        assert_eq!(mark.path.last(), points.last());
+        assert_eq!(ttl, Duration::from_millis(11_200));
+    }
 }

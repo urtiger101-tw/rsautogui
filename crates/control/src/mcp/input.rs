@@ -23,7 +23,7 @@ pub(super) struct CaptureProof {
 /// Maps one image axis to the captured region: the centre of image pixel `v`
 /// lands in region pixel `floor((v + 0.5) * desktop / image)`, so an
 /// unscaled capture maps 1:1 and every image pixel stays inside the region.
-fn scale_axis(v: i32, image: i32, desktop: i32) -> i32 {
+pub(super) fn scale_axis(v: i32, image: i32, desktop: i32) -> i32 {
     if image == desktop || image <= 0 {
         return v;
     }
