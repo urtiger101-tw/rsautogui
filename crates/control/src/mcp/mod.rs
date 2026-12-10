@@ -6,6 +6,7 @@ pub mod errors;
 pub(crate) mod input;
 mod keyboard;
 mod locate;
+mod marks;
 mod paste;
 mod pointer;
 mod screensaver;

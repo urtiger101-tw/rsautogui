@@ -151,7 +151,7 @@ cargo build --release --workspace --all-features --locked
 
 此外，伺服器提供 `logging` 能力與 `logging/setLevel`；螢幕保護程式的暫停租約會以 `notifications/message` 通知。`resources/list`、`resources/templates/list` 與 `prompts/list` 回傳空清單。
 
-**重要**：`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll` 使用最近一次 `capture` 或 `display_capture` 的 `capture_id`（60 秒內有效、單次使用）與截圖內座標。`capture` 與 `display_capture` 支援選填 `max_width`（256–16384）等比例縮小回傳 PNG 以降低 token 與延遲，結果會附帶 `image` 與 `scale`；座標仍以回傳 PNG 像素為準，由伺服器自動映射回桌面座標，32×32 像素驗證仍比對原始解析度畫面。任何嘗試都會消耗憑證；輸入後應重新擷取，確認實際結果。輸入送出不代表任務完成。
+**重要**：`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll` 使用最近一次 `capture` 或 `display_capture` 的 `capture_id`（60 秒內有效、單次使用）與截圖內座標。`capture` 與 `display_capture` 支援選填 `max_width`（256–16384）等比例縮小回傳 PNG 以降低 token 與延遲，結果會附帶 `image` 與 `scale`；兩者另支援 `format:"jpeg"` 與 `quality`（1–100，預設 75）以縮小影像，`capture` 另支援 `marks:true`（Set-of-Mark：在回傳影像畫編號方框，並回傳各編號對應的元素 ref、角色、名稱與可直接給 `click_at` 的座標；會使先前的元素 ref 失效，伺服器不呼叫任何模型）；座標仍以回傳 PNG 像素為準，由伺服器自動映射回桌面座標，32×32 像素驗證仍比對原始解析度畫面。任何嘗試都會消耗憑證；輸入後應重新擷取，確認實際結果。輸入送出不代表任務完成。
 
 `app_launch` 預設停用，只有 MCP 程序設定 `AUTOGUI_ALLOW_LAUNCH=1` 時才會啟動既存的絕對路徑 `.exe`。Agent 適用的操作 Skill 隨包提供（內含效能與加速指引）；UI Automation 細節見 [UI Automation 指南](docs/ui-automation.md)，指定顯示器與選配驅動見 [虛擬顯示器指南](docs/virtual-display.md)。
 

@@ -787,6 +787,7 @@ MCP：`ui_snapshot`（唯讀）、`ui_click`、`ui_set_value`、`ui_wait`（唯�
 - `wait_change`（§7.3）：以 `Screenshot::diff(&self, other, tolerance) -> Result<FrameDiff>`（`FrameDiff { ratio: f64, bounds: Option<Rect> }`，尺寸不同 → `InvalidArgument`）輪詢視窗或顯示器直到變化比例超過門檻或逾時。
 - `drag_path`（§5.3）：`AutoGui::drag_path(&mut self, points: &[Point], duration: Duration, button: MouseButton) -> Result<()>`，2..=256 點，依線段長度分配時間，所有路徑都會放開按鍵。
 - `run`：1..8 個 `{tool, arguments}` 步驟，依序經 `Session::call` 執行（proof、fail-safe、取消檢查不變），第一個錯誤即停止。禁止巢狀 `run`、`app_launch`、`screensaver`。`capture_id` 寫 `"$last"` 代表批次中最新一次 capture。
+- `capture` 的 Set-of-Mark 與影像格式（`crates/control/src/mcp/marks.rs`）：`capture`／`display_capture` 接受 `format`（`png` 預設｜`jpeg`）與 `quality`（1..=100，預設 75，僅 jpeg；未給 `format:"jpeg"` 卻給 `quality` → `invalid_argument`）；輸出加 `format`，圖片 MIME 對應 `image/png`／`image/jpeg`，12 MiB 上限不變。僅 `capture` 接受 `marks:true`：以 `UiAutomation::snapshot_within`（500 節點、深度 20）取得 UIA 樹，選出 enabled、非 offscreen、具 invoke/toggle/select/expand_collapse/value 其一或屬可操作 role 的元素，裁到擷取區域，邊長須 ≥ 8 px 且縮圖後 ≥ 2 px，相同矩形只留第一個，依 (top, left) 排序、最多 255（超過 → `marks_truncated:true`）。只在**回傳影像**上畫編號方框（內建 5×7 數字字型，無新依賴）；`CaptureProof.frame` 保持原圖。輸出 `marks[]` = `{mark, element(e<gen>-<index>), role, name(≤80 字元，不可信), x, y(影像座標，可直接給 click_at), rect(桌面像素)}`。標記擷取像 `ui_snapshot` 一樣開新的 ref generation，使舊 ref 失效。UIA 逾時／失敗 → 整個呼叫失敗且不存 proof。伺服器不呼叫任何模型、不開網路埠；快速決策模型（Gemini 等）只在客戶端使用（見 skills/autogui-control/SKILL.md）。
 
 ## 22. 操作提示視窗與動作紀錄（autogui-control-core，非 library API）
 

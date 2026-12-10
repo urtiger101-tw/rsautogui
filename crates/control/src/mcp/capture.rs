@@ -1,7 +1,10 @@
-//! `capture` and `display_capture`: lossless PNG results, `max_width`
-//! scaling and the single-use capture proof for pointer tools.
+//! `capture` and `display_capture`: lossless PNG (or opt-in JPEG) results,
+//! `max_width` scaling, Set-of-Mark overlays and the single-use capture
+//! proof for pointer tools.
 use super::input::CaptureProof;
+use super::marks;
 use super::session::{Session, decode, rect};
+use super::ui;
 use crate::cli::{active, capture_region, screen_region};
 use autogui::{Error, Rect, Result, Screenshot};
 use base64::Engine;
@@ -15,6 +18,9 @@ struct Target {
     target: String,
     display: Option<String>,
     max_width: Option<u32>,
+    format: Option<String>,
+    quality: Option<u32>,
+    marks: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +36,8 @@ struct DisplayCapture {
     display: String,
     region: Option<CaptureRect>,
     max_width: Option<u32>,
+    format: Option<String>,
+    quality: Option<u32>,
 }
 
 /// Lossless PNG for MCP captures: zlib level 1 with the Sub filter. On a
@@ -50,27 +58,75 @@ fn encode_png(
         .map_err(|e| Error::Screenshot(e.to_string()))?;
     Ok(bytes)
 }
-fn png(frame: Screenshot, metadata: Value) -> Result<Value> {
+/// How a capture is encoded for the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Png,
+    Jpeg(u8),
+}
+
+impl Encoding {
+    /// Parses `format` (png|jpeg, default png) and `quality` (1..=100,
+    /// default 75, jpeg only).
+    fn parse(format: Option<&str>, quality: Option<u32>) -> Result<Self> {
+        match format.unwrap_or("png") {
+            "png" if quality.is_none() => Ok(Self::Png),
+            "png" => Err(Error::InvalidArgument("quality requires format jpeg")),
+            "jpeg" => match quality.unwrap_or(75) {
+                q @ 1..=100 => Ok(Self::Jpeg(q as u8)),
+                _ => Err(Error::InvalidArgument("quality must be 1..100")),
+            },
+            _ => Err(Error::InvalidArgument("format must be png|jpeg")),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg(_) => "jpeg",
+        }
+    }
+    fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg(_) => "image/jpeg",
+        }
+    }
+}
+
+fn encode_jpeg(width: u32, height: u32, pixels: &[u8], quality: u8) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .write_image(pixels, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| Error::Screenshot(e.to_string()))?;
+    Ok(bytes)
+}
+
+fn image_result(frame: Screenshot, mut metadata: Value, encoding: Encoding) -> Result<Value> {
     let expected = u64::from(frame.width) * u64::from(frame.height) * 3;
     if frame.width == 0 || frame.height == 0 || frame.pixels.len() as u64 != expected {
         return Err(Error::InvalidArgument("invalid frame"));
     }
-    let bytes = encode_png(
-        frame.width,
-        frame.height,
-        &frame.pixels,
-        image::codecs::png::CompressionType::Level(1),
-        image::codecs::png::FilterType::Sub,
-    )?;
+    let bytes = match encoding {
+        Encoding::Png => encode_png(
+            frame.width,
+            frame.height,
+            &frame.pixels,
+            image::codecs::png::CompressionType::Level(1),
+            image::codecs::png::FilterType::Sub,
+        )?,
+        Encoding::Jpeg(quality) => encode_jpeg(frame.width, frame.height, &frame.pixels, quality)?,
+    };
     if bytes.len() > 12 * 1024 * 1024 {
         return Err(Error::InvalidArgument(
-            "PNG exceeds 12 MiB; request a smaller region",
+            "image exceeds 12 MiB; request a smaller region or lower quality",
         ));
     }
+    metadata["format"] = json!(encoding.name());
     // Image tools keep the image block; the metadata is also structured.
     Ok(
         json!({"content":[{"type":"text","text":metadata.to_string()},
-        {"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(bytes)}],
+        {"type":"image","mimeType":encoding.mime(),"data":base64::engine::general_purpose::STANDARD.encode(bytes)}],
         "structuredContent":metadata,"isError":false}),
     )
 }
@@ -150,16 +206,17 @@ fn display_capture(
         ));
     }
     check_max_width(a.max_width)?;
+    let encoding = Encoding::parse(a.format.as_deref(), a.quality)?;
     check()?;
     let frame = session.gui()?.screenshot_display_region(&display, region)?;
     check()?;
     let image = agent_image(&frame, a.max_width)?;
     let id = session.next_capture_id()?;
     let taken = Instant::now();
-    let mut metadata = json!({"display":a.display,"device_name":display.name(),"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned PNG; origin at its top-left; use with display (not target)","expires_in_seconds":60,"single_use":true});
+    let mut metadata = json!({"display":a.display,"device_name":display.name(),"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned image; origin at its top-left; use with display (not target)","expires_in_seconds":60,"single_use":true});
     image_metadata(&mut metadata, &image, region);
     let size = (to_i32(image.width)?, to_i32(image.height)?);
-    let output = png(image, metadata)?;
+    let output = image_result(image, metadata, encoding)?;
     // Screen-level proof: no window, bounds are the captured region.
     session.capture = Some(CaptureProof {
         id,
@@ -177,6 +234,8 @@ fn display_capture(
 fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
     let a: Target = decode(args)?;
     check_max_width(a.max_width)?;
+    let encoding = Encoding::parse(a.format.as_deref(), a.quality)?;
+    let marked = a.marks.unwrap_or(false);
     let display = a
         .display
         .as_deref()
@@ -196,17 +255,39 @@ fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -
     }
     let frame = capture_region(session.gui()?, display.as_ref(), region)?;
     active(&window)?;
+    let snapshot = if marked {
+        check()?;
+        Some(ui::snapshot_for_marks(session, &window, check)?)
+    } else {
+        None
+    };
     if bounds != window.box_rect()? {
         return Err(Error::InvalidArgument("window moved during capture; retry"));
     }
     check()?;
-    let image = agent_image(&frame, a.max_width)?;
+    let mut image = agent_image(&frame, a.max_width)?;
     let id = session.next_capture_id()?;
     let taken = Instant::now();
-    let mut metadata = json!({"target":a.target,"display":a.display,"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned PNG; origin at its top-left","expires_in_seconds":60,"single_use":true});
+    let mut metadata = json!({"target":a.target,"display":a.display,"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned image; origin at its top-left","expires_in_seconds":60,"single_use":true});
     image_metadata(&mut metadata, &image, region);
     let size = (to_i32(image.width)?, to_i32(image.height)?);
-    let output = png(image, metadata)?;
+    if let Some(snapshot) = snapshot {
+        // Like ui_snapshot, a marked capture starts a new ref generation.
+        let generation = ui::issue_refs(session, &a.target, &snapshot)?;
+        let (picked, truncated) =
+            marks::select(&snapshot.nodes, region, (image.width, image.height));
+        marks::annotate(&mut image, &picked);
+        metadata["marks"] = Value::Array(
+            picked
+                .iter()
+                .map(|m| {
+                    json!({"mark":m.mark,"element":ui::ref_text(generation, m.index),"role":m.role,"name":m.name,"x":m.x,"y":m.y,"rect":rect(m.rect)})
+                })
+                .collect(),
+        );
+        metadata["marks_truncated"] = json!(truncated);
+    }
+    let output = image_result(image, metadata, encoding)?;
     session.capture = Some(CaptureProof {
         id,
         target: Some(a.target),
@@ -262,8 +343,11 @@ mod tests {
     #[test]
     fn png_result_is_lossless_and_structured() {
         let frame = synthetic_frame(64, 48);
-        let r = png(frame.clone(), json!({"capture_id":"c1"})).unwrap();
-        assert_eq!(r["structuredContent"], json!({"capture_id":"c1"}));
+        let r = image_result(frame.clone(), json!({"capture_id":"c1"}), Encoding::Png).unwrap();
+        assert_eq!(
+            r["structuredContent"],
+            json!({"capture_id":"c1","format":"png"})
+        );
         assert_eq!(r["content"][1]["mimeType"], "image/png");
         let data = base64::engine::general_purpose::STANDARD
             .decode(r["content"][1]["data"].as_str().unwrap())
@@ -272,7 +356,80 @@ mod tests {
         assert_eq!(decoded.into_raw(), frame.pixels);
         let mut bad = frame;
         bad.pixels.pop();
-        assert!(png(bad, json!({})).is_err());
+        assert!(image_result(bad, json!({}), Encoding::Png).is_err());
+    }
+
+    #[test]
+    fn jpeg_result_is_smaller_and_keeps_dimensions() {
+        let frame = synthetic_frame(256, 144);
+        let png = image_result(frame.clone(), json!({}), Encoding::Png).unwrap();
+        let jpeg = image_result(frame, json!({}), Encoding::Jpeg(75)).unwrap();
+        assert_eq!(jpeg["content"][1]["mimeType"], "image/jpeg");
+        assert_eq!(jpeg["structuredContent"]["format"], "jpeg");
+        let data = |r: &Value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(r["content"][1]["data"].as_str().unwrap())
+                .unwrap()
+        };
+        let (png, jpeg) = (data(&png), data(&jpeg));
+        assert!(jpeg.len() < png.len());
+        let decoded = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (256, 144));
+    }
+
+    #[test]
+    fn bad_capture_arguments_fail_before_any_effect() {
+        let mut s = Session::default();
+        for (name, args) in [
+            ("capture", json!({"target":"w1-0","marks":"yes"})),
+            ("capture", json!({"target":"w1-0","format":"gif"})),
+            ("capture", json!({"target":"w1-0","quality":50})),
+            (
+                "capture",
+                json!({"target":"w1-0","format":"jpeg","quality":0}),
+            ),
+            ("display_capture", json!({"display":"d1","format":"gif"})),
+            ("display_capture", json!({"display":"d1","marks":true})),
+            ("display_capture", json!({"display":"d1","quality":90})),
+        ] {
+            let error = call(&mut s, name, args.clone(), &|| Ok(())).unwrap_err();
+            let code = crate::mcp::errors::report(&error).code;
+            assert_eq!(
+                code,
+                autogui_protocol::ErrorCode::InvalidArgument,
+                "{name} {args}: {error}"
+            );
+        }
+        assert!(s.capture.is_none());
+    }
+
+    #[test]
+    fn format_and_quality_parsing() {
+        assert_eq!(Encoding::parse(None, None).unwrap(), Encoding::Png);
+        assert_eq!(Encoding::parse(Some("png"), None).unwrap(), Encoding::Png);
+        assert_eq!(
+            Encoding::parse(Some("jpeg"), None).unwrap(),
+            Encoding::Jpeg(75)
+        );
+        assert_eq!(
+            Encoding::parse(Some("jpeg"), Some(100)).unwrap(),
+            Encoding::Jpeg(100)
+        );
+        for (format, quality) in [
+            (Some("gif"), None),
+            (Some("jpeg"), Some(0)),
+            (Some("jpeg"), Some(101)),
+            (None, Some(80)),
+            (Some("png"), Some(80)),
+        ] {
+            assert!(
+                matches!(
+                    Encoding::parse(format, quality),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{format:?} {quality:?}"
+            );
+        }
     }
 
     #[test]
