@@ -166,6 +166,8 @@ autogui-control settings overlay off         # 關閉「Computer use! Don't move
 autogui-control settings overlay on action-log on
 ```
 
+`overlay` 同時控制動作標記：每次指標點擊、捲動、移動、拖曳、`click_image` 與 UI Automation 動作，會在操作位置短暫顯示紅色圓環與英文短標籤（例如 `double-click`、`scroll down 3`、`set value`），拖曳顯示路徑、UIA 動作框出元素，約 1.2 秒後自動消失。標記不攔截滑鼠、不搶焦點，也不會出現在截圖中（因此 OBS／遠端桌面錄影同樣看不到）；標籤不含輸入的文字，`type_text`、`paste_text`、`hotkey` 不顯示標記。按 Ctrl+Alt+F12 立即移除。
+
 單一 MCP 主機可在其設定的 `env` 中以 `AUTOGUI_OVERLAY=0|1`、`AUTOGUI_ACTION_LOG=0|1` 覆寫設定檔。MCP 工具無法變更這兩項設定，Agent 不能自行關閉提示或紀錄。
 
 紀錄範例（每行一筆）：

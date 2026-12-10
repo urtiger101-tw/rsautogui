@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Action marker** (SPEC §22): pointer tools (`click_at`, `scroll`, `pointer_move`, `drag`, `drag_path`), `click_image`, `ui_click` and `ui_set_value` briefly show a red ring at the input point with a short English label (`click`, `double-click`, `scroll up 3`, `drag`, `set value`, the UIA method …); drags draw their path and UIA actions frame the element. Pointer markers appear at commit time, after every proof and cursor check and right before the first input event, so they add no delay. The marker is a second click-through, never-focused window on the existing overlay thread, excluded from capture (`WDA_EXCLUDEFROMCAPTURE`; no marker window if that fails), so screenshots, template matching and `wait_change` never see it — nor do OBS or RDP recordings. It lingers 1.2 s (drags: duration + 1.2 s, at most 12 s), follows the existing `overlay` setting, is never shown after the emergency stop and is removed at once by Ctrl+Alt+F12. Labels never contain typed text; `type_text`, `paste_text`, `hotkey` and `window_control` show no marker.
+
 ## 0.4.0 — 2026-12-02
 
 ### Fixed

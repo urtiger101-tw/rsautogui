@@ -49,6 +49,9 @@ pub struct Session {
     /// Nesting depth of `call`; above zero while `run` executes its steps.
     /// Only [`DepthGuard`] changes it.
     depth: u32,
+    /// The overlay setting as read by the latest `call`; the action marker
+    /// follows it (SPEC §22).
+    marker_on: bool,
     /// Hides the on-screen notice when the connection ends.
     _notice: NoticeGuard,
 }
@@ -107,6 +110,12 @@ const READ_ONLY_AFTER_STOP: &[&str] = &[
 ];
 
 impl Session {
+    /// Whether input tools should show the action marker: the overlay
+    /// setting is on and the emergency stop has not tripped. Read it before
+    /// [`gui`](Self::gui) borrows the session.
+    pub(super) fn marker_on(&self) -> bool {
+        self.marker_on && !self.stop.tripped()
+    }
     pub(super) fn gui(&mut self) -> Result<&mut AutoGui> {
         if !cfg!(windows) {
             return Err(Error::UnsupportedPlatform);
@@ -195,6 +204,7 @@ impl Session {
     ) -> Result<Value> {
         let started = Instant::now();
         let config = crate::user_config::load();
+        self.marker_on = config.overlay;
         if config.overlay && !self.stop.tripped() {
             crate::overlay::touch();
         }
@@ -354,6 +364,20 @@ mod tests {
         assert_eq!(s.depth, 0);
         assert_eq!(DepthGuard::enter(&mut s).depth, 1);
         assert_eq!(s.depth, 0);
+    }
+
+    #[test]
+    fn marker_follows_overlay_setting_and_stop() {
+        let mut s = Session::default();
+        assert!(!s.marker_on());
+        s.marker_on = true;
+        assert!(s.marker_on());
+        // Unit tests read the overlay setting as off; every call re-reads it.
+        assert!(s.call("bogus_tool", json!({}), &|| Ok(())).is_err());
+        assert!(!s.marker_on());
+        s.marker_on = true;
+        s.stop.trip();
+        assert!(!s.marker_on(), "no marker after the emergency stop");
     }
 
     fn session() -> Session {
