@@ -69,7 +69,7 @@ drop(held); // 反序釋放修飾鍵
 | 情況 | 結果／處理 |
 |---|---|
 | 螢幕保護程式、鎖定桌面，游標讀取被 Windows 拒絕 | `PermissionDenied`；恢復互動桌面後再執行 |
-| Windows 拒絕切換前景 | `PermissionDenied("SetForegroundWindow")`；工具不繞過前景鎖定 |
+| Windows 拒絕切換前景 | 被前景鎖定時，先附加到前景執行緒的輸入佇列（`AttachThreadInput`）再重試一次；仍被拒絕（例如前景是管理員權限視窗）則回傳 `PermissionDenied("SetForegroundWindow")`。不送出模擬按鍵，也不修改系統設定 |
 | 視窗在搜尋時移動 | 重新掃描；點擊前移動則中止 |
 | 視窗已關閉或換成不同 process/thread 的 handle | `WindowNotFound` |
 | 調整大小受 App 最小尺寸限制 | 確認狀態未達成時回傳錯誤，可改用 App 允許的尺寸 |
