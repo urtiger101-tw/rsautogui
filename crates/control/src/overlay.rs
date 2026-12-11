@@ -1,4 +1,4 @@
-//! On-screen notice while an agent works (SPEC §22): a small,
+//! On-screen notice while an agent works: a small,
 //! semi-transparent, click-through window at the top centre of the primary
 //! monitor that reads "Computer use! Don't move!" and names the emergency
 //! stop chord.

@@ -2,6 +2,12 @@
 //!
 //! Window control is implemented on Windows only. Other platforms return
 //! [`Error::UnsupportedPlatform`] for window APIs.
+#![warn(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    clippy::print_stderr
+)]
 
 mod backend;
 mod display;
@@ -34,7 +40,7 @@ pub use types::Box;
 pub use types::{MouseButton, Point, Rect, Rgb, Screenshot, ScrollDirection, Size, center};
 pub use window::Window;
 
-/// Common imports (SPEC section 15). `Rect` is the primary name; `Box` is the PyAutoGUI alias.
+/// Common imports. `Rect` is the primary name; `Box` is the PyAutoGUI alias.
 pub mod prelude {
     pub use crate::{
         AutoGui, Box, Error, LocateOptions, MouseButton, Point, Rect, Result, Rgb, Settings, Size,
@@ -46,7 +52,7 @@ pub mod tweens {
     pub use crate::tween::*;
 }
 
-// --- 0.3.0 WP-A: UI Automation (src/uia.rs, src/uia_win.rs; SPEC §18) ---
+// UI Automation (src/uia.rs, src/uia_win.rs).
 mod uia;
 #[cfg(all(windows, feature = "uia"))]
 mod uia_win;
@@ -54,13 +60,13 @@ pub use uia::{
     NameMatch, UiAction, UiAutomation, UiNode, UiSelector, UiSnapshot, UiSnapshotOptions,
 };
 
-// --- 0.3.0 WP-B: frame diff and emergency stop (src/diff.rs, src/stop.rs; SPEC §7.3, §19) ---
+// Frame diff and emergency stop (src/diff.rs, src/stop.rs).
 
 mod diff;
 pub mod stop;
 pub use diff::FrameDiff;
 
-// --- 0.3.0 WP-C: clipboard (src/clipboard.rs, src/clipboard_win.rs; SPEC §20) ---
+// Clipboard (src/clipboard.rs, src/clipboard_win.rs).
 pub mod clipboard;
 #[cfg(windows)]
 mod clipboard_win;

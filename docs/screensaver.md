@@ -61,12 +61,6 @@ $control = '.\target\release\autogui-control.exe'
 
 `screensaver` 路徑會在建立滑鼠／鍵盤後端前執行，讓螢幕保護程式造成游標存取拒絕時仍能查詢或要求停止。需要 Windows 與 `os` feature。
 
-## 本次驗證
-
-2026-09-26 已實測：停止正在執行的保護程式、定時還原、跨程序 `resume`、重複暫停拒絕、Ctrl+C 還原、強制結束自建暫停程序後復原。測試前後均逐項讀回啟用狀態、逾時與登入要求，確認原設定已還原。
-
-停止保護程式後，自建 Win32 App 的圖像辨識、真實點擊、繁體中文輸入、修飾鍵及 CLI 操作也已通過。結果摘要見 [交付驗證](validation-agent.md)。
-
 ## 參考
 
 - [SystemParametersInfoW：螢幕保護設定與持久化旗標](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow)

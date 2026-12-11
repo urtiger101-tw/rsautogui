@@ -1,4 +1,4 @@
-//! Emergency stop chord (SPEC section 19): Ctrl+Alt+F12.
+//! Emergency stop chord: Ctrl+Alt+F12.
 use crate::error::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -13,6 +13,10 @@ pub fn chord_down() -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_F12, VK_MENU,
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the stop chord is the one permitted key-state read"
+        )]
         let down = |vk: u16| {
             // SAFETY: GetAsyncKeyState takes a plain integer and has no pointer arguments.
             let state = unsafe { GetAsyncKeyState(i32::from(vk)) };

@@ -1,5 +1,6 @@
 //! MCP protocol pieces shared by the autogui-control launcher and runtime.
 //! Depends only on `serde_json` so the launcher stays small.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
 pub mod config;
 pub mod errors;
 pub mod export;

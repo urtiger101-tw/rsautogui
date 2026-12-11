@@ -84,7 +84,7 @@ autogui-control vision test codex-low   # 連線測試（文字）
 autogui-control vision test codex-medium --image C:\path\shot.png --question "Export 按鈕在哪裡？"
 ```
 
-不給 `--model`／`--effort` 時，使用該 CLI 自己的預設值。設定寫在 `%LOCALAPPDATA%\AutoGui\settings.json` 的 `vision` 區段，可直接編輯（格式見 SPEC §23.2）；`vision` 區段中本版不認得的鍵會原樣保留。自訂 profile 可用 `{prompt}`（提示當作參數）或 `{prompt_file}`（提示檔路徑），兩者都沒有時提示經 stdin；`.cmd`／`.bat` 程式（例如 npm 安裝的 CLI）無法接收多行參數，因此 `{prompt}` 會改成一行說明，完整提示經 stdin 傳入。不同的 Agent 主機可以在各自的 MCP `env` 設定中覆寫：
+不給 `--model`／`--effort` 時，使用該 CLI 自己的預設值。設定寫在 `%LOCALAPPDATA%\AutoGui\settings.json` 的 `vision` 區段，可直接編輯，格式為 `{"default"?, "profiles": {"名稱": {"command": [...], "model_args": [...], "effort_args": [...], "image_args": [...], "model"?, "effort"?, "timeout"?, "description"?}}}`（profile 內未知鍵為錯誤）。`command` 不經 shell 直接執行，可用佔位符 `{model} {effort} {image} {dir} {output} {prompt} {prompt_file}`；元素恰為 `{model_args}`／`{effort_args}`／`{image_args}` 時，只有對應值存在才展開該清單；有 `{output}` 時讀該檔，否則讀 stdout；`vision` 區段中本版不認得的鍵會原樣保留。自訂 profile 可用 `{prompt}`（提示當作參數）或 `{prompt_file}`（提示檔路徑），兩者都沒有時提示經 stdin；`.cmd`／`.bat` 程式（例如 npm 安裝的 CLI）無法接收多行參數，因此 `{prompt}` 會改成一行說明，完整提示經 stdin 傳入。不同的 Agent 主機可以在各自的 MCP `env` 設定中覆寫：
 
 | 環境變數 | 作用 |
 |---|---|

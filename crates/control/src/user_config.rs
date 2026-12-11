@@ -1,4 +1,4 @@
-//! Per-user AutoGui settings (SPEC §22): the on-screen "Computer use!
+//! Per-user AutoGui settings: the on-screen "Computer use!
 //! Don't move!" notice and the local action log. Both default to on.
 //!
 //! The file is `%LOCALAPPDATA%\AutoGui\settings.json`
@@ -122,7 +122,7 @@ pub(crate) fn load_file() -> Result<UserConfig> {
 }
 
 /// Writes `overlay` and `action_log` into the file, keeping every other key
-/// (the `vision` section, SPEC §23) as it is.
+/// (the `vision` section) as it is.
 pub(crate) fn save(config: &UserConfig) -> Result<PathBuf> {
     update_file(|map| {
         map.insert("overlay".into(), serde_json::Value::Bool(config.overlay));

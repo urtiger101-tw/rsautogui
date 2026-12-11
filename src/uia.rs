@@ -1,4 +1,4 @@
-//! Windows UI Automation (SPEC §18): accessibility-tree snapshots, element
+//! Windows UI Automation: accessibility-tree snapshots, element
 //! selectors and pattern actions.
 //!
 //! The COM work lives in `uia_win.rs`, on one dedicated MTA worker thread

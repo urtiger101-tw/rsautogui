@@ -1,4 +1,4 @@
-//! `window_find` (SPEC §23): find the right window of an app (Chrome,
+//! `window_find`: find the right window of an app (Chrome,
 //! Blender, ...), choose automatically when several match, and switch to it.
 //!
 //! Candidates are scored by `window_pick::rank` (hint in the title or in a
@@ -187,7 +187,7 @@ pub(super) fn call(
             Err(e) => model = json!({"error":e.to_string(),"profile":vision::describe(resolved)}),
         }
     }
-    // With a hint, only a window that matches it is switched to (SPEC §23.1).
+    // With a hint, only a window that matches it is switched to.
     let hint_matched = hint.as_ref().map(|_| ranked[0].hint > 0);
     let activate = a.activate.unwrap_or(true) && hint_matched != Some(false);
     if let (Some(hint), Some(false)) = (hint.as_deref(), hint_matched) {

@@ -1,4 +1,4 @@
-//! Windows clipboard access through `user32` / `kernel32` (SPEC §20).
+//! Windows clipboard access through `user32` / `kernel32`.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -156,7 +156,7 @@ fn put(format: u32, data: &[u8], step: &str) -> Result<()> {
 }
 
 /// Replaces the clipboard with `text`, marked so that Windows keeps it out
-/// of clipboard history and cloud clipboard (SPEC §20). Fails closed: if a
+/// of clipboard history and cloud clipboard. Fails closed: if a
 /// marker cannot be set, the text is not placed either.
 pub(crate) fn set_text(text: &str) -> Result<()> {
     let units = encode_utf16_nul(text);

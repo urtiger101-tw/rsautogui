@@ -1,4 +1,4 @@
-//! UI Automation tools (SPEC §18): ui_snapshot, ui_click, ui_set_value,
+//! UI Automation tools: ui_snapshot, ui_click, ui_set_value,
 //! ui_wait.
 //!
 //! Owned by 0.3.0 work package WP-A. Dispatched from `Session::call`. The

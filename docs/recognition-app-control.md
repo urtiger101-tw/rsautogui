@@ -50,7 +50,7 @@ screenshot.save("button.png")?;
 - 純色模板沒有可用的相關變異數，因此改用 `1 - RMSE / 255` 比較顏色距離。
 - `grayscale`：只比亮度，會失去顏色區別；亮色運算已修正為不溢位。
 - `region`：只擷取並搜尋指定範圍，結果仍回傳主螢幕絕對座標。範圍超出主螢幕會裁切；模板比有效範圍大會回傳 `InvalidArgument`。
-- 多個重疊框依 SPEC 以 IoU > 0.3 抑制；`autogui-control` 若最後仍有多個候選，會停止並要求更具辨識性的模板。
+- 多個重疊框以 IoU > 0.3 抑制；`autogui-control` 若最後仍有多個候選，會停止並要求更具辨識性的模板。
 
 大範圍搜尋建議使用 Release 建置與視窗範圍。FFT 需要與搜尋畫面大小相關的額外記憶體；低門檻或大量重複圖樣會產生更多候選，增加複核成本。
 
@@ -123,7 +123,7 @@ $env:AUTOGUI_EVIDENCE_DIR = (Join-Path (Get-Location) '.agent\live-evidence')
 cargo test --all-features --test live_app_control -- --ignored --nocapture
 ```
 
-首次實機驗收曾被 Windows `Screen-saver` 輸入桌面阻擋。新增停止功能後，已於 2026-09-26 通過上述自建視窗辨識、真實點擊、Unicode 輸入、修飾鍵與 CLI 操作驗收。結果摘要見 [交付驗證](validation-agent.md)，可使用上述命令在自己的 Windows 桌面重現。
+首次實機驗收曾被 Windows `Screen-saver` 輸入桌面阻擋。新增停止功能後，可使用上述命令在自己的 Windows 桌面重現自建視窗辨識、真實點擊、Unicode 輸入、修飾鍵與 CLI 操作驗收。
 
 ## 實作參考
 

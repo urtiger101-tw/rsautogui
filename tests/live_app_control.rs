@@ -1,4 +1,8 @@
 #![cfg(all(windows, feature = "os", feature = "opencv"))]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "asserts that drags release the mouse button"
+)]
 
 use autogui::{AutoGui, Error, LocateOptions, Point, Rect};
 #[cfg(feature = "agent")]

@@ -1,4 +1,4 @@
-//! Clipboard paste text entry (SPEC §20).
+//! Clipboard paste text entry.
 //!
 //! Owned by 0.3.0 work package WP-C. Dispatched from `Session::call`.
 use super::errors::invalid_arguments;

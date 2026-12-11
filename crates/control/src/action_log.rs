@@ -1,4 +1,4 @@
-//! Local action log (SPEC §22): one JSON line per MCP tool call or CLI
+//! Local action log: one JSON line per MCP tool call or CLI
 //! command in `%LOCALAPPDATA%\AutoGui\logs\actions-YYYY-MM-DD.jsonl`
 //! (local date). It is on by default and switched by
 //! [`crate::user_config`]. Nothing leaves the machine.

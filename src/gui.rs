@@ -61,7 +61,7 @@ impl AutoGui {
     }
 
     /// Shared safety check for every guarded path: the emergency stop chord
-    /// (Ctrl+Alt+F12, SPEC section 19) first, then the corner fail-safe.
+    /// (Ctrl+Alt+F12) first, then the corner fail-safe.
     pub(crate) fn safety_check(&self) -> Result<()> {
         check_stop_key(self.settings.stop_key)?;
         let pos = self.backend.mouse_pos()?;

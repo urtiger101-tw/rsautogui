@@ -1,4 +1,4 @@
-//! Clipboard text access and the `paste` helper (SPEC §20).
+//! Clipboard text access and the `paste` helper.
 //!
 //! Only Windows has a clipboard implementation; other platforms return
 //! [`Error::UnsupportedPlatform`] before any input is sent.

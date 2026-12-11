@@ -1,4 +1,4 @@
-//! SPEC section 6: key names resolve through the public API (recorded by FakeBackend).
+//! Key names resolve through the public API (recorded by FakeBackend).
 
 use std::time::Duration;
 

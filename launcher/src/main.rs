@@ -1,5 +1,6 @@
 //! autogui-control launcher. Handles help, version, doctor and MCP
 //! initialize/tools/list without loading autogui_runtime.dll.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
 use autogui_protocol::server as mcp;
 use help::Lang;
 use serde_json::json;

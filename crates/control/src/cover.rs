@@ -1,5 +1,5 @@
 //! Whether a window capture or pointer input would show, or land on, another
-//! window than its target (SPEC §21): the target's visible frame, a z-order
+//! window than its target: the target's visible frame, a z-order
 //! walk over the windows in front of it (primary), and a hit-test grid
 //! (second check). Shared by MCP `capture`/`vision_ask`, the pointer proofs,
 //! `click_image` and the CLI `capture`, `locate` and `click` commands.

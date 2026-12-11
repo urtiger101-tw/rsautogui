@@ -1,4 +1,4 @@
-//! `vision_ask` (SPEC §23): capture a window or display, hand the image to
+//! `vision_ask`: capture a window or display, hand the image to
 //! the user's vision delegate (a separate, usually cheaper model the user
 //! picked in settings.json, never hardcoded) and return its short answer
 //! with a `click_at`-ready point and the capture proof, or a warning when

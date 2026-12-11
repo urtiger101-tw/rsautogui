@@ -1,4 +1,4 @@
-//! Frame difference (SPEC section 7.3, 21).
+//! Frame difference.
 use crate::error::{Error, Result};
 use crate::types::{Rect, Screenshot};
 
