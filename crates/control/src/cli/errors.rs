@@ -97,6 +97,10 @@ pub(crate) fn hint(error: &Error, zh: bool) -> Option<&'static str> {
                 "請執行 autogui-control doctor 檢查環境。",
             )
         }
+        Error::Io(io) if io.kind() == ErrorKind::TimedOut => pick(
+            "The wait ran out; raise the timeout or check that the window or image is really on screen (exit code 4).",
+            "等待已逾時；請調高逾時秒數，或確認視窗或圖片確實在畫面上（結束碼 4）。",
+        ),
         Error::InvalidArgument(m) if *m == AMBIGUOUS_WINDOW => pick(
             "Use a more specific title or --process; 'autogui-control list' shows the candidates.",
             "請使用更明確的標題或 --process；autogui-control list 可列出候選視窗。",
@@ -117,6 +121,14 @@ pub(crate) fn hint(error: &Error, zh: bool) -> Option<&'static str> {
     }
 }
 
+/// The message shown to the user: the internal `io: ` prefix is dropped.
+pub(crate) fn message(error: &Error) -> String {
+    match error {
+        Error::Io(io) => io.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Writes the error to stderr (JSON when requested) and returns its exit code.
 pub(crate) fn report(error: &Error, json_output: bool) -> i32 {
     let code = exit_code(error);
@@ -125,10 +137,14 @@ pub(crate) fn report(error: &Error, json_output: bool) -> i32 {
     if json_output {
         eprintln!(
             "{}",
-            json!({"error":{"kind":kind(error),"exit_code":code,"message":error.to_string(),"hint":hint}})
+            json!({"error":{"kind":kind(error),"exit_code":code,"message":message(error),"hint":hint}})
         );
     } else {
-        eprintln!("{}{error}", if zh { "操作失敗：" } else { "Error: " });
+        eprintln!(
+            "{}{}",
+            if zh { "操作失敗：" } else { "Error: " },
+            message(error)
+        );
         if let Some(hint) = hint {
             eprintln!("{hint}");
         }
@@ -176,5 +192,14 @@ mod tests {
         let race = Error::InvalidArgument(AMBIGUOUS_WINDOW);
         assert!(hint(&race, false).is_some_and(|h| h.contains("--process")));
         assert!(hint(&race, false).is_some_and(|h| !h.contains("--help")));
+    }
+
+    #[test]
+    fn timeout_has_a_hint_and_no_io_prefix() {
+        let timeout = Error::Io(io::Error::new(ErrorKind::TimedOut, "timed out waiting"));
+        assert!(hint(&timeout, false).is_some_and(|h| h.contains("timeout")));
+        assert!(hint(&timeout, true).is_some_and(|h| h.contains("逾時")));
+        assert_eq!(message(&timeout), "timed out waiting");
+        assert_eq!(message(&Error::WindowNotFound), "window not found");
     }
 }

@@ -9,6 +9,8 @@
     * primary-monitor screenshot (read-only; skipped with -NoCapture or when no desktop)
     * autogui-control.exe cold start for '--help' (average of -Runs)
     * MCP initialize + tools/list round trip on a fresh 'autogui-control mcp' process
+    * MCP displays_list + display_capture (PNG, full first display) round trips on one
+      server process (read-only; skipped with -NoCapture)
   No mouse or keyboard input is ever sent.
 
 .EXAMPLE
@@ -114,6 +116,63 @@ $bytes = 0
 $samples = for ($i = 0; $i -lt $Runs; $i++) { $r = Invoke-McpRoundTrip; $bytes = $r.Bytes; $r.Ms }
 $s = Get-Stats $samples
 Add-Row 'mcp' 'initialize + tools/list' ("spawn included; tools/list $bytes B") $s.Median $s.Best $Runs
+
+# 3b. MCP read-only display_capture round trip: displays_list, then -Iterations full-display
+# PNG captures on one server. display_capture activates no window and sends no input.
+if (-not $NoCapture) {
+    function Invoke-McpDisplayCapture([int]$Count) {
+        $start = New-Object Diagnostics.ProcessStartInfo
+        $start.FileName = $exe
+        $start.Arguments = 'mcp'
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $process = [Diagnostics.Process]::Start($start)
+        $null = $process.StandardError.ReadToEndAsync()
+        $script:mcpId = 0
+        function Send-Mcp([string]$Method, $Params) {
+            $script:mcpId++
+            $message = @{ jsonrpc = '2.0'; id = $script:mcpId; method = $Method; params = $Params } | ConvertTo-Json -Compress -Depth 10
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $process.StandardInput.WriteLine($message)
+            $process.StandardInput.Flush()
+            do { $line = $process.StandardOutput.ReadLine() } while ($line -and $line -match '"method":"notifications/')
+            $watch.Stop()
+            @{ Ms = $watch.Elapsed.TotalMilliseconds; Bytes = [Text.Encoding]::UTF8.GetByteCount($line); Json = ($line | ConvertFrom-Json) }
+        }
+        try {
+            $null = Send-Mcp 'initialize' @{ protocolVersion = '2025-11-25'; capabilities = @{}; clientInfo = @{ name = 'bench'; version = '1' } }
+            $process.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            $process.StandardInput.Flush()
+            $list = Send-Mcp 'tools/call' @{ name = 'displays_list'; arguments = @{} }
+            if ($list.Json.result.isError -or $list.Json.error) { throw "displays_list failed: $($list.Json.result.content[0].text)" }
+            $display = $list.Json.result.structuredContent.displays[0].display
+            if (-not $display) { throw 'no display reported by displays_list' }
+            $ms = @()
+            $bytes = 0
+            for ($i = 0; $i -lt $Count; $i++) {
+                $r = Send-Mcp 'tools/call' @{ name = 'display_capture'; arguments = @{ display = $display } }
+                if ($r.Json.result.isError -or $r.Json.error) { throw "display_capture failed: $($r.Json | ConvertTo-Json -Compress -Depth 4)" }
+                $ms += $r.Ms
+                $bytes = $r.Bytes
+            }
+            @{ Samples = $ms; Bytes = $bytes }
+        } finally {
+            $process.StandardInput.Close()
+            if (-not $process.WaitForExit(10000)) { $process.Kill() }
+        }
+    }
+    try {
+        $r = Invoke-McpDisplayCapture $Iterations
+        $s = Get-Stats $r.Samples
+        Add-Row 'mcp' 'display_capture png full' ("read-only; reply $($r.Bytes) B") $s.Median $s.Best $Iterations
+    } catch {
+        Write-Warning "MCP display_capture unavailable: $($_.Exception.Message)"
+    }
+}
 
 # 4. Binary sizes.
 foreach ($name in @('autogui-control.exe', 'autogui_runtime.dll')) {

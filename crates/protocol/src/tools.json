@@ -172,7 +172,7 @@
   {
     "name": "display_capture",
     "title": "Capture Display",
-    "description": "Capture a real image (PNG, or JPEG with format) from a selected physical or IDD virtual display without activating a window. Default is the full display. A supplied region uses global desktop physical pixels and must fit entirely inside it; at most 16 megapixels. Returns a screen-level capture_id for one click_at/pointer_move/drag/scroll (pass display, not target) within 60 seconds, with coordinates relative to this image; useful when a window refuses focus. New captures and other tool calls (except session_status and cursor_position) invalidate it.",
+    "description": "Capture a real image (PNG, or JPEG with format) from a selected physical or IDD virtual display without activating a window. Default is the full display. A supplied region uses global desktop physical pixels and must fit entirely inside it; at most 16 megapixels. Returns a screen-level capture_id for one click_at/pointer_move/drag/drag_path/scroll (pass display, not target) within 60 seconds, with coordinates relative to this image; useful when a window refuses focus. New captures and other tool calls (except session_status and cursor_position) invalidate it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -184,18 +184,22 @@
           "type": "object",
           "properties": {
             "left": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Left edge in desktop physical pixels (may be negative on multi-monitor layouts)."
             },
             "top": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Top edge in desktop physical pixels (may be negative on multi-monitor layouts)."
             },
             "width": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "description": "Width in physical pixels."
             },
             "height": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "description": "Height in physical pixels."
             }
           },
           "required": [
@@ -204,7 +208,8 @@
             "width",
             "height"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "Optional crop in global desktop physical pixels; must fit entirely inside the display."
         },
         "max_width": {
           "type": "integer",
@@ -219,7 +224,7 @@
             "jpeg"
           ],
           "default": "png",
-          "description": "Image encoding. png (default) is lossless; jpeg is much smaller and faster to send for overview shots (small text and thin lines blur). Pointer coordinates are unaffected."
+          "description": "Image encoding. png (default) is lossless; jpeg is about half the bytes (fewer image tokens) but slower to encode than png, good for overview shots (small text and thin lines blur). Pointer coordinates are unaffected."
         },
         "quality": {
           "type": "integer",
@@ -266,7 +271,7 @@
         },
         "capture_id": {
           "type": "string",
-          "description": "Single-use proof for one click_at/pointer_move/drag/scroll."
+          "description": "Single-use proof for one click_at/pointer_move/drag/drag_path/scroll."
         },
         "pointer_coordinates": {
           "type": "string",
@@ -594,21 +599,26 @@
             "move",
             "resize",
             "close"
-          ]
+          ],
+          "description": "What to do with the window. move needs x and y; resize needs width and height; close posts WM_CLOSE (may prompt to save)."
         },
         "x": {
-          "type": "integer"
+          "type": "integer",
+          "description": "Left edge in desktop physical pixels; only for move."
         },
         "y": {
-          "type": "integer"
+          "type": "integer",
+          "description": "Top edge in desktop physical pixels; only for move."
         },
         "width": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Width in desktop physical pixels; only for resize."
         },
         "height": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Height in desktop physical pixels; only for resize."
         }
       },
       "required": [
@@ -680,7 +690,7 @@
   {
     "name": "capture",
     "title": "Capture Window",
-    "description": "Activate target and return its visible region on the selected display (default primary). Metadata uses Windows desktop physical pixels. Not offscreen rendering. Returns capture_id for one click_at/pointer_move/drag/scroll (pass target) within 60 seconds; coordinates for those tools are relative to this image. New captures and other tool calls (except session_status and cursor_position) invalidate it. Optional marks:true runs a UI Automation snapshot and draws numbered boxes on the returned image (only there, never on the proof) around enabled, visible, actionable elements; the marks array maps each number to an element ref (usable with ui_click like ui_snapshot refs), role, name (untrusted), a click_at-ready x,y and its desktop rect. It invalidates earlier element refs, like ui_snapshot. Boxes sit on top of the real pixels and can hide small details; capture without marks to see them. The server calls no model.",
+    "description": "Activate target and return its visible region on the selected display (default primary). Metadata uses Windows desktop physical pixels. Not offscreen rendering. Returns capture_id for one click_at/pointer_move/drag/drag_path/scroll (pass target) within 60 seconds; coordinates for those tools are relative to this image. New captures and other tool calls (except session_status and cursor_position) invalidate it. Optional marks:true runs a UI Automation snapshot and draws numbered boxes on the returned image (only there, never on the proof) around enabled, visible, actionable elements; the marks array maps each number to an element ref (usable with ui_click like ui_snapshot refs), role, name (untrusted), a click_at-ready x,y and its desktop rect. It invalidates earlier element refs, like ui_snapshot. Boxes sit on top of the real pixels and can hide small details; capture without marks to see them. The server calls no model.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -705,7 +715,7 @@
             "jpeg"
           ],
           "default": "png",
-          "description": "Image encoding. png (default) is lossless; jpeg is much smaller and faster to send for overview shots (small text and thin lines blur). Pointer coordinates are unaffected."
+          "description": "Image encoding. png (default) is lossless; jpeg is about half the bytes (fewer image tokens) but slower to encode than png, good for overview shots (small text and thin lines blur). Pointer coordinates are unaffected."
         },
         "quality": {
           "type": "integer",
@@ -760,7 +770,7 @@
         },
         "capture_id": {
           "type": "string",
-          "description": "Single-use proof for one click_at/pointer_move/drag/scroll."
+          "description": "Single-use proof for one click_at/pointer_move/drag/drag_path/scroll."
         },
         "pointer_coordinates": {
           "type": "string",
@@ -885,23 +895,27 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "default": 0.95
+          "default": 0.95,
+          "description": "Minimum match score from 0 to 1 (higher is stricter). Mutually exclusive with exact."
         },
         "exact": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Require a pixel-exact match instead of a confidence score. Mutually exclusive with confidence."
         },
         "timeout": {
           "type": "number",
           "minimum": 0,
           "maximum": 30,
-          "default": 5
+          "default": 5,
+          "description": "Seconds to keep retrying recognition before failing."
         },
         "scale": {
           "type": "number",
           "minimum": 0.1,
           "maximum": 4,
-          "default": 1
+          "default": 1,
+          "description": "Resize the template by this factor before matching, e.g. 1.25 when the app runs at 125% scaling."
         },
         "display": {
           "type": "string",
@@ -991,23 +1005,27 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "default": 0.95
+          "default": 0.95,
+          "description": "Minimum match score from 0 to 1 (higher is stricter). Mutually exclusive with exact."
         },
         "exact": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Require a pixel-exact match instead of a confidence score. Mutually exclusive with confidence."
         },
         "timeout": {
           "type": "number",
           "minimum": 0,
           "maximum": 30,
-          "default": 5
+          "default": 5,
+          "description": "Seconds to keep retrying recognition before failing."
         },
         "scale": {
           "type": "number",
           "minimum": 0.1,
           "maximum": 4,
-          "default": 1
+          "default": 1,
+          "description": "Resize the template by this factor before matching, e.g. 1.25 when the app runs at 125% scaling."
         },
         "display": {
           "type": "string",
@@ -1081,7 +1099,7 @@
   {
     "name": "click_at",
     "title": "Click at Captured Point",
-    "description": "Send a real click (left/right/middle, 1-3 clicks) at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display). Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
+    "description": "Send a real click (left/right/middle, 1-3 clicks) at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display), within 60 s; coordinates are relative to the captured image. Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1114,7 +1132,8 @@
             "right",
             "middle"
           ],
-          "default": "left"
+          "default": "left",
+          "description": "Mouse button."
         },
         "clicks": {
           "type": "integer",
@@ -1189,7 +1208,7 @@
   {
     "name": "pointer_move",
     "title": "Move Pointer",
-    "description": "Move the real cursor to an observed image point (e.g. to reveal hover menus or tooltips) using a single-use proof from capture (pass target) or display_capture (pass display). Sends no button or wheel input. Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
+    "description": "Move the real cursor to an observed image point (e.g. to reveal hover menus or tooltips) using a single-use proof from capture (pass target) or display_capture (pass display). Sends no button or wheel input. Same proof checks and limits as click_at (single use, 60 s, exact-pixel patch, no focus change). Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1273,7 +1292,7 @@
   {
     "name": "drag",
     "title": "Drag",
-    "description": "Press a mouse button at one observed image point, move to a second point of the same image and release, using a single-use proof from capture (pass target) or display_capture (pass display). Both points must lie inside the captured image (and window). The button is released on every error path. Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
+    "description": "Press a mouse button at one observed image point, move to a second point of the same image and release, using a single-use proof from capture (pass target) or display_capture (pass display). Both points must lie inside the captured image (and window). The button is released on every error path. Same proof checks and limits as click_at (single use, 60 s, exact-pixel patch, no focus change). Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1316,7 +1335,8 @@
             "right",
             "middle"
           ],
-          "default": "left"
+          "default": "left",
+          "description": "Mouse button."
         },
         "duration_ms": {
           "type": "integer",
@@ -1401,7 +1421,7 @@
   {
     "name": "scroll",
     "title": "Scroll",
-    "description": "Send wheel input at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display). Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
+    "description": "Send wheel input at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display). Same proof checks and limits as click_at (single use, 60 s, exact-pixel patch, no focus change). Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1435,7 +1455,8 @@
         },
         "horizontal": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Scroll horizontally instead of vertically (positive clicks scroll right)."
         }
       },
       "required": [
@@ -1553,13 +1574,15 @@
             "present",
             "absent",
             "foreground"
-          ]
+          ],
+          "description": "present: a matching window exists; absent: none exists; foreground: a matching window is in the foreground."
         },
         "timeout": {
           "type": "number",
           "minimum": 0,
           "maximum": 30,
-          "default": 5
+          "default": 5,
+          "description": "Seconds to poll before failing."
         }
       },
       "required": [
@@ -1863,13 +1886,15 @@
             "maxLength": 32
           },
           "minItems": 1,
-          "maxItems": 8
+          "maxItems": 8,
+          "description": "Key names, pressed together in order and released in reverse (e.g. [\"ctrl\",\"a\"]). Accepted, case-insensitive: single printable ASCII characters (a, 1, !); enter, tab, space, backspace, delete, esc, up, down, left, right, home, end, pageup, pagedown; shift, ctrl, alt (and shiftright, ctrlright, altright), meta; capslock, numlock, scrolllock, printscreen, insert, pause, sleep; volumedown, volumeup, volumemute; f1 to f24. Aliases: return, escape, cmd/command/win/windows/super (meta), control, option, pgup, pgdn/pgdown."
         },
         "presses": {
           "type": "integer",
           "minimum": 1,
           "maximum": 50,
-          "default": 1
+          "default": 1,
+          "description": "How many times to repeat the whole chord."
         }
       },
       "required": [
@@ -1916,13 +1941,15 @@
             "pause",
             "resume",
             "stop"
-          ]
+          ],
+          "description": "status reads the state; pause suspends auto-start; resume ends a pause; stop ends an active .scr saver."
         },
         "seconds": {
           "type": "integer",
           "minimum": 1,
           "maximum": 86400,
-          "default": 900
+          "default": 900,
+          "description": "Pause length in seconds (only for pause); the pause also ends on resume or MCP disconnection."
         }
       },
       "required": [
@@ -2179,7 +2206,8 @@
             "collapse",
             "focus"
           ],
-          "default": "auto"
+          "default": "auto",
+          "description": "auto uses the element's pattern, falling back to a real click; click forces a real click; the others force that pattern."
         }
       },
       "required": [
@@ -2372,7 +2400,8 @@
             "present",
             "absent"
           ],
-          "default": "present"
+          "default": "present",
+          "description": "present waits for a match to appear; absent waits for it to disappear."
         },
         "abort_on": {
           "type": "array",
@@ -2388,7 +2417,8 @@
           "type": "number",
           "minimum": 0,
           "maximum": 30,
-          "default": 5
+          "default": 5,
+          "description": "Seconds to poll before failing with code timeout."
         }
       },
       "required": [
@@ -2534,19 +2564,23 @@
           "properties": {
             "x": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "description": "Left edge in image-relative pixels."
             },
             "y": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "description": "Top edge in image-relative pixels."
             },
             "width": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "description": "Width in pixels."
             },
             "height": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "description": "Height in pixels."
             }
           },
           "required": [
@@ -2637,7 +2671,7 @@
   {
     "name": "drag_path",
     "title": "Drag Path",
-    "description": "Press a mouse button at the first observed image point, move through each following point of the same image in order and release, using a single-use proof from capture (pass target) or display_capture (pass display). Every point must lie inside the captured image (and window). Movement time is split across segments in proportion to their length. The button is released on every error path, including fail-safe trips mid-path. Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch at the start and end points before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Capture again to verify the result.",
+    "description": "Press a mouse button at the first observed image point, move through each following point of the same image in order and release, using a single-use proof from capture (pass target) or display_capture (pass display). Every point must lie inside the captured image (and window). Movement time is split across segments in proportion to their length. The button is released on every error path, including fail-safe trips mid-path. Same proof checks and limits as click_at, applied at the start and end points. Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2686,7 +2720,8 @@
             "right",
             "middle"
           ],
-          "default": "left"
+          "default": "left",
+          "description": "Mouse button."
         },
         "duration_ms": {
           "type": "integer",
@@ -3092,16 +3127,20 @@
           "description": "Display-only capture rectangle in desktop physical pixels",
           "properties": {
             "left": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Left edge in desktop physical pixels."
             },
             "top": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Top edge in desktop physical pixels."
             },
             "width": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Width in physical pixels."
             },
             "height": {
-              "type": "integer"
+              "type": "integer",
+              "description": "Height in physical pixels."
             }
           },
           "required": [
