@@ -35,6 +35,30 @@ pub(crate) fn apply(
     }
 }
 
+/// Rejects a bad action or argument shape before any window is looked up.
+pub(crate) fn validate(action: &str, has_pair: bool) -> autogui::Result<()> {
+    match action {
+        "inspect" | "activate" | "minimize" | "maximize" | "restore" | "hide" | "show"
+        | "close" => {
+            if has_pair {
+                Err(Error::InvalidArgument(
+                    "only move/resize accept coordinates",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        "move" | "resize" => {
+            if has_pair {
+                Ok(())
+            } else {
+                Err(Error::InvalidArgument("move/resize require two integers"))
+            }
+        }
+        _ => Err(Error::InvalidArgument("unknown window action")),
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> autogui::Result<()> {
     if args.len() != 2 && args.len() != 4 {
         return Err(Error::InvalidArgument(
@@ -53,6 +77,7 @@ pub(crate) fn run(args: &[String]) -> autogui::Result<()> {
     } else {
         None
     };
+    validate(&args[0], pair.is_some())?;
     let mut gui = AutoGui::new()?;
     let window = unique_window(&mut gui, &args[1])?;
     apply(&window, &args[0], pair)?;
@@ -76,4 +101,18 @@ pub(crate) fn run(args: &[String]) -> autogui::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate;
+
+    #[test]
+    fn validate_checks_the_action_before_any_lookup() {
+        assert!(validate("close", false).is_ok());
+        assert!(validate("move", true).is_ok());
+        assert!(validate("move", false).is_err());
+        assert!(validate("close", true).is_err());
+        assert!(validate("explode", false).is_err());
+    }
 }

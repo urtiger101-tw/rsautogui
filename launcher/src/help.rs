@@ -64,13 +64,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "list",
-        usage: "list [title] [--process name] [--foreground]",
+        usage: "list [title] [--process name] [--foreground] [--titled-only]",
         summary: t("List visible windows", "列出可見視窗"),
         example: "list notepad --foreground",
     },
     CommandSpec {
         name: "wait",
-        usage: "wait <title> [present|absent|foreground] [timeout] [--process name]",
+        usage: "wait <title> [present|absent|foreground] [timeout] [--process name] [--titled-only]",
         summary: t(
             "Wait for a window state (default present, 10 s)",
             "等待視窗狀態（預設 present，10 秒）",
@@ -141,10 +141,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "vision",
         usage: "vision [list|preset <codex|claude|agy>|default <name>|remove <name>|test [name]] [--model M] [--effort E] [--name N] [--default] [--image F]",
         summary: t(
-            "Set up the vision delegate: the model CLI on your own plan that MCP vision_ask and window_find ask (no model is built in)",
-            "設定視覺委派模型：MCP vision_ask 與 window_find 使用的模型 CLI（使用你自己的訂閱方案，不內建任何模型）",
+            "Set up the vision delegate: the model CLI on your own plan that MCP vision_ask and window_find ask (no model is built in; without --model/--effort the CLI's own default is used)",
+            "設定視覺委派模型：MCP vision_ask 與 window_find 使用的模型 CLI（使用你自己的訂閱方案，不內建任何模型；不給 --model／--effort 時使用該 CLI 自己的預設值）",
         ),
-        example: "vision preset codex --model gpt-6.2-sol --effort medium",
+        example: "vision preset codex --model <model> --effort medium",
     },
     CommandSpec {
         name: "window",
@@ -330,8 +330,8 @@ const EXIT_CODES: &[(&str, Text)] = &[
     (
         "5",
         t(
-            "environment blocked / doctor fail",
-            "環境受阻 / doctor 有失敗項",
+            "environment blocked, doctor fail, or stopped by Ctrl+Alt+F12",
+            "環境受阻、doctor 有失敗項，或被 Ctrl+Alt+F12 緊急停止",
         ),
     ),
     ("6", t("fail-safe triggered", "觸發 fail-safe")),

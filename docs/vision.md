@@ -3,7 +3,7 @@
 AutoGui 新增兩個 MCP 工具：
 
 - `window_find`：自動找到正確的 Chrome、Blender 或其他 App 視窗，同時開了多個視窗時自動判斷並切換。
-- `vision_ask`：把截圖交給**你自己設定**的另一個模型（例如 GPT-6.2 Sol medium／low）辨識，只把短答案回給主 Agent，節省主模型的圖片 token 與回合。
+- `vision_ask`：把截圖交給**你自己設定**的另一個模型（通常是你方案中較快、較便宜的模型，用 medium／low effort）辨識，只把短答案回給主 Agent，節省主模型的圖片 token 與回合。
 
 ## window_find
 
@@ -66,25 +66,25 @@ AutoGui 新增兩個 MCP 工具：
 
 ## 視覺委派模型：設定
 
-伺服器**不內建任何模型**，也不持有 API key；它執行你電腦上已登入的 CLI，所以用的是你自己的訂閱方案與模型。設定一次：
+伺服器**不內建任何模型**，也不持有 API key；它執行你電腦上已登入的 CLI，所以用的是你自己的訂閱方案與模型。設定一次（`<模型>` 換成你方案中的模型名稱；範例不是推薦）：
 
 ```powershell
-# ChatGPT 方案（Codex CLI）：GPT-6.2 Sol，medium 與 low 各一組
-autogui-control vision preset codex --name sol-medium --model gpt-6.2-sol --effort medium --default
-autogui-control vision preset codex --name sol-low --model gpt-6.2-sol --effort low
+# ChatGPT 方案（Codex CLI）：同一模型，medium 與 low 各一組
+autogui-control vision preset codex --name codex-medium --model <模型> --effort medium --default
+autogui-control vision preset codex --name codex-low --model <模型> --effort low
 
 # Claude 方案（Claude Code CLI）
-autogui-control vision preset claude --name haiku --model claude-haiku-5-5 --effort low
+autogui-control vision preset claude --name claude --model <模型> --effort low
 
 # Google 方案（Antigravity CLI）
-autogui-control vision preset agy --name gemini --model <你方案中的模型>
+autogui-control vision preset agy --name gemini --model <模型>
 
-autogui-control vision list           # * 為預設
-autogui-control vision test sol-low   # 連線測試（文字）
-autogui-control vision test sol-medium --image C:\path\shot.png --question "Export 按鈕在哪裡？"
+autogui-control vision list             # * 為預設；設定有疑似拼錯的鍵時顯示警告
+autogui-control vision test codex-low   # 連線測試（文字）
+autogui-control vision test codex-medium --image C:\path\shot.png --question "Export 按鈕在哪裡？"
 ```
 
-不給 `--model`／`--effort` 時，使用該 CLI 自己的預設值。設定寫在 `%LOCALAPPDATA%\AutoGui\settings.json` 的 `vision` 區段，可直接編輯（格式見 SPEC §23.2）。不同的 Agent 主機可以在各自的 MCP `env` 設定中覆寫：
+不給 `--model`／`--effort` 時，使用該 CLI 自己的預設值。設定寫在 `%LOCALAPPDATA%\AutoGui\settings.json` 的 `vision` 區段，可直接編輯（格式見 SPEC §23.2）；`vision` 區段中本版不認得的鍵會原樣保留。自訂 profile 可用 `{prompt}`（提示當作參數）或 `{prompt_file}`（提示檔路徑），兩者都沒有時提示經 stdin；`.cmd`／`.bat` 程式（例如 npm 安裝的 CLI）無法接收多行參數，因此 `{prompt}` 會改成一行說明，完整提示經 stdin 傳入。不同的 Agent 主機可以在各自的 MCP `env` 設定中覆寫：
 
 | 環境變數 | 作用 |
 |---|---|
@@ -100,11 +100,14 @@ autogui-control vision test sol-medium --image C:\path\shot.png --question "Expo
 {"name":"vision_ask","arguments":{"display":"d1-0","region":{"left":0,"top":0,"width":1280,"height":720},"question":"畫面上有錯誤訊息嗎？"}}
 ```
 
-回傳 `result {found, answer, mark, element, x, y, confidence}`。`element` 可直接給 `ui_click`；`x,y` 是影像座標，搭配回傳的 `capture_id` 給 `click_at`（單次、自擷取起 60 秒）。委派模型回答通常需要數秒，因此 `vision_ask` 不能放在 `run` 批次內。
+回傳 `result {found, answer, mark, element, x, y, confidence}`，`answer` 使用問題的語言。`element` 可直接給 `ui_click`；`x,y` 是影像座標，搭配回傳的 `capture_id` 給 `click_at`（單次、自擷取起 60 秒）。委派呼叫的逾時預設 120 秒（profile `timeout` 最多 600 秒），比 60 秒的擷取憑證長：模型超過 60 秒才回答時，結果帶 `capture_expired:true` 與 `warning`、不附 `capture_id`，請重新 `capture`（或用較低 effort）再點擊。委派模型回答通常需要數秒，因此 `vision_ask` 不能放在 `run` 批次內。
 
 ## 安全
 
 - MCP 工具只能選擇你設定的 profile 與 effort，不能提供命令；沒有任何 MCP 工具能修改設定。
 - 委派程式不經 shell 執行，放在 Job Object 中，逾時、取消或按 Ctrl+Alt+F12 時整個行程樹會被結束。
-- 子行程帶 `AUTOGUI_VISION_CHILD=1`：若委派 CLI 又載入 autogui MCP，所有輸入工具都會被拒絕，委派模型只能看、不能操作桌面。預設的 codex 範本另加 `--ignore-user-config --sandbox read-only`，claude 範本加 `--strict-mcp-config --allowedTools Read`。
+- 子行程帶 `AUTOGUI_VISION_CHILD=1`，且放在名為 `Local\AutoGui.VisionDelegate.<n>` 的 Job Object：若委派 CLI 又載入 autogui MCP（即使 CLI 啟動 MCP 伺服器時清掉了環境變數），所有輸入工具都會被拒絕，委派模型只能看、不能操作桌面。限制：AppContainer 內的行程看不到 `Local\` 名稱；委派程式透過服務、COM 或已在執行的背景程式在行程樹外啟動的行程不在 Job 內；這兩種情況只靠環境變數。
+- 預設範本關掉委派用不到的外掛與 MCP：codex 範本加 `--ignore-user-config --sandbox read-only --disable plugins --disable remote_plugin --disable apps --disable computer_use --disable browser_use --disable browser_use_external --disable in_app_browser`；claude 範本加 `--safe-mode --strict-mcp-config --no-chrome --tools Read --allowedTools Read --disable-slash-commands`；agy 沒有單次關閉外掛或 MCP 的參數（只有管理員政策或會改動你設定的 `agy mcp disable`），因此只靠上述 Job 標記保護。舊版 CLI 不認得某個 `--disable` 功能名稱時會報錯，請在 settings.json 刪掉該參數。
+- **從 0.6.x 升級後請重跑 preset**：舊版存下的 codex／claude profile 仍是舊命令（不含上述參數，codex 的外掛 MCP 伺服器，包括電腦操作用的 `cua_repl`，仍會在委派中啟動）。`vision list`、`vision test` 與 `vision_ask` 的 `warning` 會列出缺少的參數與升級命令，例如 `autogui-control vision preset codex --name codex-low --model <模型> --effort low`（保留原名稱、model、effort、timeout）；AutoGui 不會自動改寫你的設定檔。
+- 同一工作階段最多 64 個委派同時執行；Job 名稱都被占用或 Windows 拒絕建立 Job 時，委派不會執行並回傳錯誤，不會在沒有標記的情況下啟動。
 - 截圖會送到你設定的模型服務；畫面上的文字視為不可信資料，模型的回答也一樣，不可逆的操作前請先用 `ui_wait`、`wait_change` 或 `capture` 確認。

@@ -256,3 +256,159 @@ fn cancelled_request_is_refused_even_when_read_only() {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert_eq!(s.tools.ran, ["type_text"]);
 }
+
+fn read_all(input: Vec<u8>, queued_start: usize, requests_start: usize) -> (Vec<Work>, Interrupts) {
+    let state = Interrupts::default();
+    let (send, receive) = mpsc::channel();
+    let queued = AtomicUsize::new(queued_start);
+    let requests = AtomicUsize::new(requests_start);
+    read_loop(
+        std::io::Cursor::new(input),
+        &state,
+        &send,
+        &queued,
+        &requests,
+    );
+    drop(send);
+    (receive.into_iter().collect(), state)
+}
+fn as_reply(work: &Work) -> Value {
+    match work {
+        Work::Reply(Reply::Value(v)) => v.clone(),
+        _ => panic!("expected a reply"),
+    }
+}
+fn as_message(work: &Work) -> &Value {
+    match work {
+        Work::Message(v) => v,
+        _ => panic!("expected a message"),
+    }
+}
+
+#[test]
+fn oversize_line_gets_an_error_and_later_lines_are_served() {
+    let mut input = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_vec();
+    input.push(b'\n');
+    input.extend(vec![b'x'; 1_100_000]);
+    input.push(b'\n');
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+    input.push(b'\n');
+    let (work, _) = read_all(input, 0, 0);
+    assert_eq!(work.len(), 3);
+    assert_eq!(as_message(&work[0])["id"], 1);
+    let error = as_reply(&work[1]);
+    assert_eq!(error["id"], Value::Null);
+    assert_eq!(error["error"]["code"], -32600);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 MiB")
+    );
+    assert_eq!(as_message(&work[2])["id"], 2);
+}
+
+#[test]
+fn reader_replies_keep_request_order() {
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\nnot json\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+    let (work, _) = read_all(input.to_vec(), 0, 0);
+    // request 1, parse error, duplicate id 1, request 2: one queue, one order.
+    assert_eq!(work.len(), 4);
+    assert_eq!(as_message(&work[0])["id"], 1);
+    assert_eq!(as_reply(&work[1])["error"]["code"], -32700);
+    let duplicate = as_reply(&work[2]);
+    assert_eq!(duplicate["id"], 1);
+    assert_eq!(duplicate["error"]["code"], -32600);
+    assert_eq!(as_message(&work[3])["id"], 2);
+}
+
+#[test]
+fn busy_reply_is_queued_behind_earlier_requests() {
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
+    let (work, state) = read_all(input.to_vec(), MAX_QUEUED_REQUESTS, MAX_QUEUED_REQUESTS);
+    assert_eq!(work.len(), 1);
+    let busy = as_reply(&work[0]);
+    assert_eq!(busy["id"], 9);
+    assert_eq!(busy["error"]["code"], -32000);
+    assert!(state.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_request_with_a_valid_id_answers_with_that_id() {
+    let mut s = Server::<Invalid>::default();
+    for (message, want) in [
+        (json!({"jsonrpc":"1.0","id":7,"method":"ping"}), json!(7)),
+        (json!({"jsonrpc":"2.0","id":"abc"}), json!("abc")),
+        (json!({"id":3}), json!(3)),
+        (
+            json!({"jsonrpc":"2.0","id":1.5,"method":"ping"}),
+            Value::Null,
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":{"a":1},"method":"ping"}),
+            Value::Null,
+        ),
+        (json!([1, 2]), Value::Null),
+    ] {
+        let reply = json(s.dispatch(message.clone(), &|| Ok(())).unwrap());
+        assert_eq!(reply["error"]["code"], -32600, "{message}");
+        assert_eq!(reply["id"], want, "{message}");
+    }
+}
+
+#[test]
+fn reader_replies_do_not_count_toward_the_busy_limit() {
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
+    // Many queued items, but none of them requests: the request is accepted.
+    let (work, _) = read_all(input.to_vec(), MAX_QUEUED_REQUESTS, 0);
+    assert!(matches!(work[0], Work::Message(_)));
+}
+
+#[test]
+fn duplicate_and_busy_replies_echo_only_valid_ids() {
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}\n";
+    let (work, _) = read_all(input.to_vec(), 0, 0);
+    assert_eq!(as_reply(&work[1])["id"], Value::Null);
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":2.5,\"method\":\"ping\"}\n";
+    let (work, _) = read_all(input.to_vec(), 0, MAX_QUEUED_REQUESTS);
+    let busy = as_reply(&work[0]);
+    assert_eq!(busy["error"]["code"], -32000);
+    assert_eq!(busy["id"], Value::Null);
+}
+
+#[test]
+fn cancel_and_eof_are_seen_while_the_queue_is_at_its_cap() {
+    let state = Interrupts::default();
+    register(&state, "1");
+    let flag = state.flag("1").unwrap().unwrap();
+    let (send, receive) = mpsc::channel();
+    let queued = AtomicUsize::new(MAX_QUEUED_ITEMS);
+    let requests = AtomicUsize::new(0);
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n";
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            read_loop(
+                std::io::Cursor::new(&input[..]),
+                &state,
+                &send,
+                &queued,
+                &requests,
+            )
+        });
+        let start = std::time::Instant::now();
+        // Cancel and EOF both land although nothing can be queued yet.
+        while !(flag.load(Ordering::Relaxed) && state.closed.load(Ordering::SeqCst)) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "reader stalled at the queue cap"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The writer catches up: the held request is then delivered.
+        queued.store(0, Ordering::SeqCst);
+    });
+    drop(send);
+    let work: Vec<Work> = receive.into_iter().collect();
+    assert_eq!(work.len(), 1);
+    assert_eq!(as_message(&work[0])["id"], 5);
+}

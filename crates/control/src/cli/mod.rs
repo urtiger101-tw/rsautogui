@@ -3,6 +3,7 @@ use autogui::{AutoGui, Display, Error, LocateOptions, Point, Rect, Screenshot, W
 use std::time::{Duration, Instant};
 
 use crate::commands::{display as display_command, screensaver, session, window as window_command};
+use crate::cover::{self, Target};
 use crate::desktop;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,7 +42,8 @@ fn number(value: Option<&String>, default: f64) -> autogui::Result<f64> {
     Ok(value)
 }
 
-/// Splits "--process <name>" and "--foreground" from positional arguments.
+/// Splits "--process <name>", "--foreground" and "--titled-only" from positional
+/// arguments. Any other `--flag` is a usage error (exit 2) instead of a title.
 fn parse_filter(args: &[String]) -> autogui::Result<(desktop::WindowFilter, Vec<String>)> {
     let mut filter = desktop::WindowFilter::default();
     let mut positional = Vec::new();
@@ -55,10 +57,23 @@ fn parse_filter(args: &[String]) -> autogui::Result<(desktop::WindowFilter, Vec<
                 filter.process = Some(name.clone());
             }
             "--foreground" => filter.foreground = true,
+            "--titled-only" => filter.titled_only = true,
+            flag if flag.starts_with("--") => {
+                return Err(Error::InvalidArgument(
+                    "unknown option for list/wait; use --help",
+                ));
+            }
             _ => positional.push(arg.clone()),
         }
     }
     Ok((filter, positional))
+}
+
+/// Tells the user on stderr (stdout stays parseable) when nothing matched.
+fn note_no_match(windows: &[Window]) {
+    if windows.is_empty() && !quiet() {
+        eprintln!("{}", tr!("no windows match", "沒有符合的視窗"));
+    }
 }
 
 fn print_windows(windows: &[Window]) -> autogui::Result<()> {
@@ -156,15 +171,57 @@ pub(crate) fn screen_region(
         ))
 }
 
+/// Holds `Settings::pause` at zero for one control-layer read and restores
+/// it on drop, also on unwind. The library's fail-safe checks still run;
+/// input and window changes keep their pause.
+struct ReadWithoutPause<'a> {
+    gui: &'a mut AutoGui,
+    pause: Duration,
+}
+
+impl<'a> ReadWithoutPause<'a> {
+    fn new(gui: &'a mut AutoGui) -> Self {
+        let pause = std::mem::take(&mut gui.settings_mut().pause);
+        Self { gui, pause }
+    }
+}
+
+impl Drop for ReadWithoutPause<'_> {
+    fn drop(&mut self) {
+        self.gui.settings_mut().pause = self.pause;
+    }
+}
+
+/// Reads `region` (desktop physical pixels) without `Settings::pause`.
 pub(crate) fn capture_region(
     gui: &mut AutoGui,
     display: Option<&Display>,
     region: Rect,
 ) -> autogui::Result<Screenshot> {
+    let read = ReadWithoutPause::new(gui);
     match display {
-        Some(display) => gui.screenshot_display_region(display, region),
-        None => gui.screenshot_region(region),
+        Some(display) => read.gui.screenshot_display_region(display, region),
+        None => read.gui.screenshot_region(region),
     }
+}
+
+/// The read half of one locate poll: captures `region` and lists template
+/// matches, both without `Settings::pause`.
+pub(crate) fn read_matches(
+    gui: &mut AutoGui,
+    display: Option<&Display>,
+    region: Rect,
+    needle: &Screenshot,
+    confidence: Option<f32>,
+) -> autogui::Result<Vec<Rect>> {
+    let frame = capture_region(gui, display, region)?;
+    let options = LocateOptions {
+        confidence,
+        ..Default::default()
+    };
+    ReadWithoutPause::new(gui)
+        .gui
+        .locate_all(needle, &frame, &options)
 }
 
 pub(crate) fn scaled_template(path: &str, scale: f64) -> autogui::Result<Screenshot> {
@@ -198,15 +255,10 @@ pub(crate) fn locate_target(
     loop {
         check_cancelled()?;
         active(window)?;
-        let window_rect = window.box_rect()?;
-        let region = screen_region(gui, window, display)?;
-        let frame = capture_region(gui, display, region)?;
-        let options = LocateOptions {
-            confidence,
-            ..Default::default()
-        };
-        let matches = gui.locate_all(needle, &frame, &options)?;
-        if window.is_active()? && window.box_rect()? == window_rect {
+        // The visible frame only, like capture.
+        let (window_rect, region) = cover::visible_geometry(gui, window, display)?;
+        let matches = read_matches(gui, display, region, needle, confidence)?;
+        if window.is_active()? && window.visible_bounds()? == window_rect {
             if matches.len() > 1 {
                 return Err(Error::InvalidArgument(errors::AMBIGUOUS_IMAGE));
             }
@@ -229,7 +281,38 @@ pub(crate) fn locate_target(
     }
 }
 
+/// Whether a command only reads (SPEC §23.2: allowed inside a vision
+/// delegate). `capture`, `locate` and `click` activate their window, so
+/// they are not; `mcp` starts a server that applies the same rule per tool.
+/// Anything not listed, unknown commands included, is refused.
+fn read_only_command(args: &[String]) -> bool {
+    let word = |i: usize| args.get(i).map(String::as_str);
+    match word(0) {
+        None | Some("--help" | "-h" | "__runtime-version" | "list" | "wait" | "session") => true,
+        Some("mcp") => args.len() == 1,
+        Some("window") => word(1) == Some("inspect"),
+        Some("display") => matches!(word(1), Some("list" | "capture")),
+        Some("ui") => matches!(word(1), Some("snapshot" | "wait")),
+        Some("settings") => args.len() == 1,
+        Some("vision") => args.len() == 1 || (args.len() == 2 && word(1) == Some("list")),
+        Some("screensaver") => args.len() == 1 || (args.len() == 2 && word(1) == Some("status")),
+        Some(_) => false,
+    }
+}
+
+/// Refuses commands that send input, change windows, launch apps or change
+/// settings when this process runs inside a vision delegate.
+fn delegate_guard(args: &[String], inside_delegate: bool) -> autogui::Result<()> {
+    if inside_delegate && !read_only_command(args) {
+        return Err(Error::PermissionDenied(
+            "autogui runs inside a vision delegate (AUTOGUI_VISION_CHILD=1); only read-only commands are allowed",
+        ));
+    }
+    Ok(())
+}
+
 fn run(mut args: Vec<String>) -> autogui::Result<()> {
+    delegate_guard(&args, crate::vision::inside_delegate())?;
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!("Help is provided by the launcher: run 'autogui-control --help'.");
         return Ok(());
@@ -327,19 +410,21 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
         if command == "list" {
             if positional.len() > 1 {
                 return Err(Error::InvalidArgument(
-                    "list [title] [--process name] [--foreground]",
+                    "list [title] [--process name] [--foreground] [--titled-only]",
                 ));
             }
             let filter = desktop::WindowFilter {
                 title: positional.first().cloned(),
                 ..filter
             };
-            print_windows(&desktop::list(&mut gui, &filter)?)?;
+            let windows = desktop::list(&mut gui, &filter)?;
+            print_windows(&windows)?;
+            note_no_match(&windows);
             return Ok(());
         }
         if positional.len() > 3 {
             return Err(Error::InvalidArgument(
-                "wait <title> [present|absent|foreground] [timeout] [--process name]",
+                "wait <title> [present|absent|foreground] [timeout] [--process name] [--titled-only]",
             ));
         }
         let state = positional
@@ -368,10 +453,10 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
             &|| Ok(()),
         )?;
         print_windows(&found)?;
+        note_no_match(&found);
         return Ok(());
     }
-    let window = unique_window(&mut gui, &args[1])?;
-    // Validate image and numeric arguments before changing foreground focus.
+    // Validate image and numeric arguments before the window lookup and any focus change.
     let prepared = if command == "click" || command == "locate" {
         let confidence = if args.get(3).is_some_and(|s| s == "exact") {
             None
@@ -399,12 +484,14 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
     } else {
         None
     };
+    let window = unique_window(&mut gui, &args[1])?;
     window.activate()?;
     active(&window)?;
     match command {
         "capture" => {
-            let region = screen_region(&gui, &window, display.as_ref())?;
-            capture_region(&mut gui, display.as_ref(), region)?.save(&args[2])?;
+            // Like MCP capture: the visible frame, refused when covered.
+            let (_, region) = cover::visible_geometry(&gui, &window, display.as_ref())?;
+            cover::read_uncovered(&mut gui, &window, display.as_ref(), region)?.save(&args[2])?;
             if json_output() {
                 println!(
                     "{}",
@@ -473,18 +560,20 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
                     },
                 )?;
                 active(&window)?;
-                if window.box_rect()? != captured_window {
+                if window.visible_bounds()? != captured_window {
                     return Err(Error::InvalidArgument(errors::WINDOW_MOVED));
                 }
                 if let Some(display) = &display {
                     gui.move_to_display(display, point)?;
                     active(&window)?;
                     display.validate()?;
-                    if window.box_rect()? != captured_window || gui.position()? != point {
+                    if window.visible_bounds()? != captured_window || gui.position()? != point {
                         return Err(Error::InvalidArgument(errors::CURSOR_MOVED));
                     }
+                    cover::require_points_shown(&window, &[point], cover::COVERED_IMAGE)?;
                     gui.click()?;
                 } else {
+                    cover::require_points_shown(&window, &[point], cover::COVERED_IMAGE)?;
                     gui.click_xy(point.x, point.y)?;
                 }
             }
@@ -533,5 +622,112 @@ pub fn main() {
     let code = run_cli();
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn vision_delegate_cli_allows_only_read_only_commands() {
+        let allowed: &[&[&str]] = &[
+            &[],
+            &["--help"],
+            &["-h"],
+            &["__runtime-version"],
+            &["mcp"],
+            &["list"],
+            &["list", "Notepad", "--process", "notepad.exe"],
+            &["wait", "Notepad", "present", "3"],
+            &["session"],
+            &["session", "status", "--json"],
+            &["window", "inspect", "Notepad"],
+            &["display", "list"],
+            &["display", "capture", r"\\.\DISPLAY1", "out.png"],
+            &["ui", "snapshot", "Notepad", "--max-nodes", "50"],
+            &["ui", "wait", "Notepad", "--text", "Saved"],
+            &["settings"],
+            &["vision"],
+            &["vision", "list"],
+            &["screensaver"],
+            &["screensaver", "status"],
+        ];
+        for args in allowed {
+            assert!(delegate_guard(&s(args), true).is_ok(), "{args:?}");
+        }
+        let refused: &[&[&str]] = &[
+            &["click", "Notepad", "button.png"],
+            &["type", "Notepad", "hello"],
+            &["paste", "Notepad", "hello"],
+            // These two activate the window first.
+            &["capture", "Notepad", "out.png"],
+            &["locate", "Notepad", "button.png"],
+            &["window", "activate", "Notepad"],
+            &["window", "close", "Notepad"],
+            &["window", "move", "Notepad", "1", "2"],
+            &["window"],
+            &["display", "move", r"\\.\DISPLAY2", "Notepad"],
+            &["display"],
+            &["ui", "click", "Notepad", "--name", "OK"],
+            &["ui", "set-value", "Notepad", "--text", "x"],
+            &["settings", "overlay", "off"],
+            &["settings", "action-log", "off"],
+            &["vision", "preset", "codex"],
+            &["vision", "default", "codex"],
+            &["vision", "remove", "codex"],
+            &["vision", "test"],
+            &["vision", "list", "extra"],
+            &["screensaver", "pause", "60"],
+            &["screensaver", "pause", "60", "--managed"],
+            &["screensaver", "resume"],
+            &["screensaver", "stop"],
+            &["screensaver", "status", "extra"],
+            &["mcp", "extra"],
+            &["bogus"],
+        ];
+        for args in refused {
+            let result = delegate_guard(&s(args), true);
+            assert!(
+                matches!(&result, Err(Error::PermissionDenied(m)) if m.contains("AUTOGUI_VISION_CHILD")),
+                "{args:?}: {result:?}"
+            );
+            assert_eq!(
+                errors::exit_code(result.as_ref().unwrap_err()),
+                errors::BLOCKED
+            );
+            // Outside a delegate the guard never refuses.
+            assert!(delegate_guard(&s(args), false).is_ok(), "{args:?}");
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_filter_accepts_known_flags() {
+        let (filter, positional) = parse_filter(&strings(&[
+            "Note",
+            "--process",
+            "notepad",
+            "--foreground",
+            "--titled-only",
+        ]))
+        .unwrap();
+        assert_eq!(positional, ["Note"]);
+        assert_eq!(filter.process.as_deref(), Some("notepad"));
+        assert!(filter.foreground && filter.titled_only);
+    }
+
+    #[test]
+    fn parse_filter_rejects_unknown_flags() {
+        let error = parse_filter(&strings(&["--proccess", "notepad"])).unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument(_)));
+        assert_eq!(errors::exit_code(&error), 2);
     }
 }

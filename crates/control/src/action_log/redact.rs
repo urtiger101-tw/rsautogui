@@ -87,9 +87,47 @@ fn hide_except_selectors(args: &Value) -> Value {
     }
 }
 
+/// `run` arguments that match the published schema: `steps` (an array of
+/// `{tool: known tool name, arguments?: object}`), `settle_ms` (an integer)
+/// and `image` (`none` or `last`), nothing else.
+fn well_formed_run(args: &Value) -> bool {
+    let Some(map) = args.as_object() else {
+        return false;
+    };
+    let known_keys = map
+        .keys()
+        .all(|k| ["steps", "settle_ms", "image"].contains(&k.as_str()));
+    let settle = map
+        .get("settle_ms")
+        .is_none_or(|v| v.is_u64() || v.is_i64());
+    let image = map
+        .get("image")
+        .is_none_or(|v| v.as_str().is_some_and(|i| ["none", "last"].contains(&i)));
+    let Some(steps) = map.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    known_keys
+        && settle
+        && image
+        && steps.iter().all(|step| {
+            step.as_object().is_some_and(|step| {
+                step.keys().all(|k| k == "tool" || k == "arguments")
+                    && step
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| autogui_protocol::tools::NAMES.contains(&t))
+                    && step.get("arguments").is_none_or(Value::is_object)
+            })
+        })
+}
+
 fn redact_inner(tool: &str, args: &Value) -> Value {
     let known = autogui_protocol::tools::NAMES.contains(&tool);
     if !known || TEXT_TOOLS.contains(&tool) {
+        return hide_except_selectors(args);
+    }
+    if tool == "run" && !well_formed_run(args) {
+        // Any key or step the schema does not describe may hold text.
         return hide_except_selectors(args);
     }
     let mut logged = cut_all(args);
@@ -201,6 +239,66 @@ mod tests {
         // Nested text inside an otherwise known text tool.
         let logged = redact_tool_args("paste_text", &json!({"extra":{"deep":["abc"]}}));
         assert_eq!(logged["extra"]["deep"][0], "[3 chars]");
+    }
+
+    #[test]
+    fn malformed_run_hides_everything_but_selectors() {
+        // steps is not an array.
+        let logged = redact_tool_args("run", &json!({"steps":"type secret now"}));
+        assert_eq!(logged["steps"], "[15 chars]");
+        // Extra key on run, with a well-formed step.
+        let logged = redact_tool_args(
+            "run",
+            &json!({"note":"secret","target":"w1-0","steps":[{"tool":"hotkey","arguments":{"keys":["a"]}}]}),
+        );
+        assert_eq!(logged["note"], "[6 chars]");
+        assert_eq!(logged["target"], "w1-0");
+        // Extra key inside a step, and a step whose arguments are not an object.
+        let logged = redact_tool_args(
+            "run",
+            &json!({"steps":[{"tool":"hotkey","arguments":{},"text":"secret"}]}),
+        );
+        assert_eq!(logged["steps"][0]["text"], "[6 chars]");
+        let logged = redact_tool_args(
+            "run",
+            &json!({"steps":[{"tool":"type_text","arguments":"secret"}]}),
+        );
+        assert_eq!(logged["steps"][0]["arguments"], "[6 chars]");
+        // A well-formed run keeps its readable tool names.
+        let logged = redact_tool_args(
+            "run",
+            &json!({"settle_ms":50,"steps":[{"tool":"hotkey","arguments":{}}]}),
+        );
+        assert_eq!(logged["steps"][0]["tool"], "hotkey");
+    }
+
+    #[test]
+    fn run_values_outside_the_schema_are_hidden() {
+        let logged = redact_tool_args(
+            "run",
+            &json!({"image":"hunter2 secret","settle_ms":"pw 123",
+                "steps":[{"tool":"secret-as-tool","arguments":{}}]}),
+        );
+        assert_eq!(logged["image"], "[14 chars]");
+        assert_eq!(logged["settle_ms"], "[6 chars]");
+        assert_eq!(logged["steps"][0]["tool"], "[14 chars]");
+        // Each bad value alone is enough.
+        for args in [
+            json!({"image":"hunter2","steps":[{"tool":"hotkey","arguments":{}}]}),
+            json!({"settle_ms":"pw","steps":[{"tool":"hotkey","arguments":{}}]}),
+            json!({"steps":[{"tool":"my-password","arguments":{}}]}),
+        ] {
+            let text = redact_tool_args("run", &args).to_string();
+            assert!(
+                !text.contains("hunter2") && !text.contains("pw") && !text.contains("my-password"),
+                "{text}"
+            );
+        }
+        let ok = redact_tool_args(
+            "run",
+            &json!({"image":"last","settle_ms":0,"steps":[{"tool":"hotkey","arguments":{}}]}),
+        );
+        assert_eq!(ok["image"], "last");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Template recognition tools: `locate` and `click_image`.
 use super::session::{Session, decode, rect, text};
 use crate::cli::{active, capture_region, locate_target, scaled_template};
+use crate::cover::{COVERED_IMAGE, Target, require_points_shown};
 use autogui::{Error, LocateOptions, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,7 +53,11 @@ pub(super) fn call(
         }
         Some(value as f32)
     };
-    if !std::path::Path::new(&a.template).is_absolute() {
+    // Checked before any file access: a UNC or device path would make
+    // Windows contact another host (sending the user's credentials).
+    if !std::path::Path::new(&a.template).is_absolute()
+        || (cfg!(windows) && !crate::desktop::local_drive_path(&a.template))
+    {
         return Err(Error::InvalidArgument(
             "template must be an absolute local image path",
         ));
@@ -99,7 +104,7 @@ pub(super) fn call(
         )?;
         check()?;
         active(&window)?;
-        if window.box_rect()? != bounds {
+        if window.visible_bounds()? != bounds {
             return Err(Error::InvalidArgument("window moved; retry recognition"));
         }
         if let Some(display) = &display {
@@ -107,14 +112,17 @@ pub(super) fn call(
             check()?;
             active(&window)?;
             display.validate()?;
-            if window.box_rect()? != bounds || gui.position()? != point {
+            if window.visible_bounds()? != bounds || gui.position()? != point {
                 return Err(Error::InvalidArgument(
                     "target or cursor moved before click; retry recognition",
                 ));
             }
+            // Click time: nothing in front may show at or receive the point.
+            require_points_shown(&window, &[point], COVERED_IMAGE)?;
             mark();
             gui.click()?;
         } else {
+            require_points_shown(&window, &[point], COVERED_IMAGE)?;
             mark();
             gui.click_xy(point.x, point.y)?;
         }

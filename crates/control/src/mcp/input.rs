@@ -1,5 +1,6 @@
 //! Capture-bound pointer input and bounded Unicode text batches.
-use crate::cli::{active, capture_region, screen_region};
+use crate::cli::capture_region;
+use crate::cover::{Target, require_points_shown, visible_geometry};
 use autogui::{AutoGui, Display, Error, MouseButton, Point, Rect, Result, Screenshot, Window};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,10 @@ pub(super) struct CaptureProof {
     pub id: String,
     pub target: Option<String>,
     pub display: Option<String>,
+    /// Window proofs: the target's visible frame (`cover::Target::visible_bounds`).
+    /// Display proofs: the captured region.
     pub bounds: Rect,
+    /// The captured desktop region: `bounds` clipped to the display.
     pub region: Rect,
     /// Full-resolution pixels of `region`, used for the pre-input patch check.
     pub frame: Screenshot,
@@ -115,6 +119,19 @@ impl CaptureProof {
         point: Point,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        let target = window.map(|w| w as &dyn Target);
+        self.verify_on(gui, target, display, point, check)
+    }
+
+    /// [`verify`](Self::verify) against any [`Target`] (tests inject one).
+    fn verify_on(
+        &self,
+        gui: &mut AutoGui,
+        window: Option<&dyn Target>,
+        display: Option<&Display>,
+        point: Point,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         check()?;
         self.fresh()?;
         if let Some(display) = display {
@@ -123,10 +140,8 @@ impl CaptureProof {
         // Display-level proofs have no window; foreground/geometry checks apply
         // only to window proofs. Freshness, display and pixels apply to both.
         if let Some(window) = window {
-            active(window)?;
-            if window.box_rect()? != self.bounds
-                || screen_region(gui, window, display)? != self.region
-            {
+            window.active()?;
+            if visible_geometry(gui, window, display)? != (self.bounds, self.region) {
                 return Err(Error::InvalidArgument(
                     "window/display geometry changed; capture again",
                 ));
@@ -141,12 +156,15 @@ impl CaptureProof {
         check()?;
         self.fresh()?;
         if let Some(window) = window {
-            active(window)?;
-            if window.box_rect()? != self.bounds {
+            window.active()?;
+            if window.visible_bounds()? != self.bounds {
                 return Err(Error::InvalidArgument(
                     "window moved before input; capture again",
                 ));
             }
+            // Nothing in front may show at or receive `point` (z-order walk
+            // and the hit test ui_click uses).
+            require_points_shown(window, &[point], COVERED_INPUT)?;
         }
         if let Some(display) = display {
             display.validate()?;
@@ -154,6 +172,10 @@ impl CaptureProof {
         Ok(())
     }
 }
+
+/// Pointer input refused: the point shows or belongs to another window.
+pub(crate) const COVERED_INPUT: &str =
+    "another window covers the input point; bring the target to the front, then capture again";
 
 /// Parses the optional pointer button name; default left.
 pub(super) fn button(name: Option<&str>) -> Result<MouseButton> {
@@ -388,6 +410,50 @@ mod tests {
         assert_eq!(path.last(), Some(&end));
         assert!(path.iter().all(|q| p.bounds.contains(q.x, q.y)));
         assert_eq!(drag_path(start, end, 0), vec![end]);
+    }
+
+    /// Review finding 4: the commit-time coverage check of a window proof
+    /// (injected target; fake screen of the same pixels as the proof).
+    #[test]
+    fn verify_refuses_a_covered_input_point_and_checks_it_last() {
+        use crate::cover::fake::FakeTarget;
+        let p = CaptureProof {
+            id: "c1".into(),
+            target: Some("w1-0".into()),
+            display: None,
+            bounds: Rect::new(10, 10, 100, 80),
+            region: Rect::new(10, 10, 100, 80),
+            frame: Screenshot::solid(100, 80, Rgb::new(0, 0, 0)),
+            image: (100, 80),
+            taken: Instant::now(),
+        };
+        let point = p.point(Some("w1-0"), None, "c1", 50, 40).unwrap();
+        let mut gui = AutoGui::with_fake(autogui::FakeBackend::new(200, 150));
+        let clear = FakeTarget::new(p.bounds, None);
+        p.verify_on(&mut gui, Some(&clear), None, point, &|| Ok(()))
+            .unwrap();
+        assert_eq!(clear.checks.get(), 1);
+        let (areas, sliver, points) = clear.seen.borrow()[0].clone();
+        assert_eq!(
+            (areas, sliver, points),
+            (
+                vec![Rect::new(60, 50, 1, 1)],
+                crate::cover::Purpose::Input,
+                vec![point]
+            )
+        );
+        let covered = FakeTarget::new(p.bounds, Some(1));
+        assert!(matches!(
+            p.verify_on(&mut gui, Some(&covered), None, point, &|| Ok(())),
+            Err(Error::PermissionDenied(COVERED_INPUT))
+        ));
+        // A moved window fails before the coverage check.
+        let moved = FakeTarget::new(Rect::new(11, 10, 100, 80), None);
+        assert!(
+            p.verify_on(&mut gui, Some(&moved), None, point, &|| Ok(()))
+                .is_err()
+        );
+        assert_eq!(moved.checks.get(), 0);
     }
 
     #[test]

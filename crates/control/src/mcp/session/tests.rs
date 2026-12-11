@@ -426,3 +426,200 @@ fn argument_decode_errors_are_clean_invalid_arguments() {
     assert!(e.hint.contains("inputSchema"));
     assert!(s.gui.is_none());
 }
+
+#[test]
+fn stopped_result_trips_the_session_latch() {
+    let mut s = session();
+    // The guarded path of a state-changing tool reports Error::Stopped, as
+    // AutoGui::before_action does when it sees the chord before the 30 ms
+    // poller sampled it.
+    let first = s.call(
+        "screensaver",
+        json!({"action":"pause","seconds":5}),
+        &|| Err(Error::Stopped),
+    );
+    assert!(matches!(first, Err(Error::Stopped)), "{first:?}");
+    assert!(s.stop.tripped(), "a stopped result must trip the latch");
+    assert!(!s.marker_on());
+    // Later input is refused with `stopped` before its own arguments are read.
+    let next = s.call("type_text", json!({"target":"w1-0","text":"x"}), &|| Ok(()));
+    assert!(matches!(next, Err(Error::Stopped)), "{next:?}");
+    // Observation still runs.
+    let list = s.call("windows_list", json!({"bogus":1}), &|| Ok(()));
+    assert!(!matches!(list, Err(Error::Stopped)), "{list:?}");
+}
+
+#[test]
+fn wait_change_preserves_the_capture_proof() {
+    let mut s = session();
+    // Fails on the unlisted target; the proof must survive either way.
+    let _ = s.call("wait_change", json!({"target":"w1-0","timeout":0}), &|| {
+        Ok(())
+    });
+    assert!(s.capture.is_some(), "wait_change consumed the proof");
+    let _ = s.call("wait_change", json!({"bogus":1}), &|| Ok(()));
+    assert!(s.capture.is_some());
+}
+
+#[test]
+fn locate_refuses_non_local_template_paths_before_file_access() {
+    if !cfg!(windows) {
+        return;
+    }
+    for name in ["locate", "click_image"] {
+        // Device and relative paths only, so a regression can never reach
+        // the network; UNC forms are tested on desktop::local_drive_path.
+        for template in [r"\\.\NUL", r"\\?\C:\Windows\win.ini", "ok.png", r"x\ok.png"] {
+            let mut s = session();
+            let result = s.call(
+                name,
+                json!({"target":"w1-0","template":template,"exact":true}),
+                &|| Ok(()),
+            );
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(m)) if m.contains("local image path")),
+                "{name} {template}: {result:?}"
+            );
+            assert!(s.gui.is_none());
+        }
+    }
+}
+
+#[test]
+fn delegate_resume_is_refused_but_status_runs() {
+    let latch = StopLatch::new();
+    let resume = json!({"action":"resume"});
+    let status = json!({"action":"status"});
+    // Outside a delegate resume stays read-only (also after the stop).
+    assert!(matches!(
+        admit("screensaver", &resume, &latch, false),
+        Ok(true)
+    ));
+    // Inside, it would end a pause another session owns.
+    assert!(matches!(
+        admit("screensaver", &resume, &latch, true),
+        Err(Error::PermissionDenied(m)) if m.contains("AUTOGUI_VISION_CHILD")
+    ));
+    assert!(matches!(
+        admit("screensaver", &status, &latch, true),
+        Ok(true)
+    ));
+    latch.trip();
+    assert!(matches!(
+        admit("screensaver", &resume, &latch, false),
+        Ok(true)
+    ));
+    assert!(matches!(
+        admit("screensaver", &resume, &latch, true),
+        Err(Error::Stopped)
+    ));
+    assert!(matches!(
+        admit("screensaver", &status, &latch, true),
+        Ok(true)
+    ));
+}
+
+#[test]
+fn delegate_allows_only_observing_calls() {
+    let latch = StopLatch::new();
+    let allowed = [
+        ("windows_list", json!({})),
+        ("display_capture", json!({"display":"d1-0"})),
+        ("ui_snapshot", json!({"target":"w1-0"})),
+        ("wait_change", json!({"target":"w1-0"})),
+        (
+            "window_control",
+            json!({"target":"w1-0","action":"inspect"}),
+        ),
+        ("window_find", json!({"app":"chrome","activate":false})),
+        (
+            "window_find",
+            json!({"app":"chrome","hint":"x","activate":false,"select_tab":false,"search_tabs":true,"ask_model":false}),
+        ),
+        (
+            "window_find",
+            json!({"app":"blender","activate":false,"wait":5,"dismiss_startup":false}),
+        ),
+        (
+            "run",
+            json!({"steps":[{"tool":"windows_list"},
+                {"tool":"window_control","arguments":{"target":"w1-0","action":"inspect"}},
+                {"tool":"window_find","arguments":{"app":"x","activate":false}},
+                {"tool":"wait_change","arguments":{"target":"w1-0"}}]}),
+        ),
+    ];
+    for (name, args) in &allowed {
+        assert!(admit(name, args, &latch, true).is_ok(), "{name} {args}");
+    }
+    let refused = [
+        ("capture", json!({"target":"w1-0"})),
+        ("click_at", json!({})),
+        ("type_text", json!({})),
+        ("paste_text", json!({})),
+        ("hotkey", json!({})),
+        ("app_launch", json!({})),
+        ("vision_ask", json!({})),
+        ("ui_click", json!({})),
+        ("ui_set_value", json!({})),
+        ("locate", json!({})),
+        ("click_image", json!({})),
+        ("window_to_display", json!({})),
+        ("screensaver", json!({"action":"pause"})),
+        ("screensaver", json!({"action":"stop"})),
+        (
+            "window_control",
+            json!({"target":"w1-0","action":"activate"}),
+        ),
+        ("window_control", json!({"target":"w1-0","action":"close"})),
+        ("window_control", json!({"target":"w1-0"})),
+        ("window_find", json!({"app":"chrome"})),
+        ("window_find", json!({"app":"chrome","activate":true})),
+        ("window_find", json!({"app":"chrome","activate":"false"})),
+        (
+            "window_find",
+            json!({"app":"chrome","activate":false,"select_tab":true}),
+        ),
+        (
+            "window_find",
+            json!({"app":"chrome","activate":false,"ask_model":true}),
+        ),
+        (
+            "window_find",
+            json!({"app":"blender","activate":false,"dismiss_startup":true}),
+        ),
+        (
+            "run",
+            json!({"steps":[{"tool":"windows_list"},{"tool":"capture"}]}),
+        ),
+        (
+            "run",
+            json!({"steps":[{"tool":"window_find","arguments":{"app":"x"}}]}),
+        ),
+        ("run", json!({"steps":{"tool":"windows_list"}})),
+        ("run", json!({"steps":[]})),
+        ("run", json!({"steps":[{"tool":"windows_list"}],"extra":1})),
+        ("bogus_tool", json!({})),
+    ];
+    for (name, args) in &refused {
+        assert!(
+            matches!(
+                admit(name, args, &latch, true),
+                Err(Error::PermissionDenied(_))
+            ),
+            "{name} {args}"
+        );
+        // Outside a delegate the same calls are not refused here.
+        assert!(admit(name, args, &latch, false).is_ok(), "{name} {args}");
+    }
+    // The stop latch still applies to the delegate's allowed non-read-only calls.
+    latch.trip();
+    let find = json!({"app":"chrome","activate":false});
+    assert!(matches!(
+        admit("window_find", &find, &latch, true),
+        Err(Error::Stopped)
+    ));
+    assert!(matches!(
+        admit("windows_list", &json!({}), &latch, true),
+        Ok(true)
+    ));
+}

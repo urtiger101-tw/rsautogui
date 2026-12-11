@@ -27,6 +27,43 @@ pub(crate) fn invalid_arguments(detail: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// Typed marker for input that failed after part of it was already sent
+/// (`type_text`): the source error plus how much text arrived.
+#[derive(Debug)]
+struct PartialInput {
+    source: Error,
+    sent: usize,
+    total: usize,
+}
+
+impl std::fmt::Display for PartialInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for PartialInput {}
+
+/// Wraps `source` after `sent` of `total` characters were already typed, so
+/// the report states how much arrived and forbids a blind retry.
+/// [`Error::Stopped`] is returned unchanged: the stop latch keys on it.
+pub(crate) fn partial_input(source: Error, sent: usize, total: usize) -> Error {
+    if sent == 0 || matches!(source, Error::Stopped) {
+        return source;
+    }
+    Error::Io(std::io::Error::other(PartialInput {
+        source,
+        sent,
+        total,
+    }))
+}
+
+const PARTIAL_HINT: &str = "part of the text is already in the app: do not retry blindly; capture or ui_snapshot the target to see what arrived, then type only the missing part";
+
+fn partial_of(error: &std::io::Error) -> Option<&PartialInput> {
+    error.get_ref().and_then(|inner| inner.downcast_ref())
+}
+
 /// The error a cancellation check returns once the client cancelled the
 /// request or disconnected. Recognised by type, never by its wording.
 pub fn cancelled() -> Error {
@@ -52,6 +89,25 @@ pub fn report(error: &Error) -> ToolError {
                 "check the tool's inputSchema in tools/list; unknown fields are rejected",
             );
         }
+        // not_found messages are written for the agent (window_find, vision
+        // programs, templates): "io: " only obscures them.
+        Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound && partial_of(e).is_none() => {
+            return ToolError::from_io(e);
+        }
+        Error::Io(e) if partial_of(e).is_some() => {
+            let p = partial_of(e).expect("checked by the guard");
+            let inner = report(&p.source);
+            return ToolError::new(inner.code, format!(
+                "{} (after {} of {} characters were already sent; the failing chunk may be partly typed)",
+                inner.message, p.sent, p.total
+            ))
+            .with_hint(if inner.hint.is_empty() {
+                PARTIAL_HINT.to_string()
+            } else {
+                format!("{}. {PARTIAL_HINT}", inner.hint)
+            })
+            .with_retryable(false);
+        }
         Error::WindowNotFound => (
             ErrorCode::WindowNotFound,
             "the window closed or changed identity; re-run windows_list (or window_wait) for fresh targets",
@@ -59,6 +115,11 @@ pub fn report(error: &Error) -> ToolError {
         Error::PermissionDenied(m) if m.contains("vision delegate") => {
             return ToolError::new(ErrorCode::PermissionDenied, message)
                 .with_hint("this server was started by a vision delegate: answer from the screenshot you were given and do not try to act")
+                .with_retryable(false);
+        }
+        Error::PermissionDenied(m) if m.contains("another window covers") => {
+            return ToolError::new(ErrorCode::PermissionDenied, message)
+                .with_hint("a window in front of the target would be captured or clicked instead; ask the user to move or minimize it, or use display_capture only if a whole-screen capture is intended")
                 .with_retryable(false);
         }
         Error::PermissionDenied(m) if m.contains("SetForegroundWindow") => {
@@ -125,10 +186,12 @@ pub fn report(error: &Error) -> ToolError {
                 .with_hint("the action may already have taken effect; re-observe with ui_snapshot (or capture) before retrying")
                 .with_retryable(false);
         }
-        Error::Uia(_) => (
-            ErrorCode::Internal,
-            "UI Automation failed or the app is not responding; retry once, then fall back to capture and pixel tools",
-        ),
+        // The hint says "retry once", so the flag must agree.
+        Error::Uia(_) => {
+            return ToolError::new(ErrorCode::Internal, message)
+                .with_hint("UI Automation failed or the app is not responding; retry once, then fall back to capture and pixel tools")
+                .with_retryable(true);
+        }
         Error::InvalidArgument(m) => {
             // "...; retry" marks a transient race (window moved, focus changed).
             return ToolError::new(ErrorCode::InvalidArgument, message)
@@ -263,6 +326,12 @@ mod tests {
                 false,
             ),
             (Error::Io(std::io::Error::other("disk")), "internal", false),
+            (Error::Uia("pattern failed".into()), "internal", true),
+            (
+                Error::Uia("unconfirmed: the action may have run".into()),
+                "internal",
+                false,
+            ),
         ];
         for (error, code, retryable) in cases {
             let r = crate::mcp::errors::result(&error);
@@ -275,7 +344,8 @@ mod tests {
             let expected = match &error {
                 Error::Io(e)
                     if autogui_protocol::is_cancellation(e)
-                        || e.kind() == std::io::ErrorKind::InvalidInput =>
+                        || e.kind() == std::io::ErrorKind::InvalidInput
+                        || e.kind() == std::io::ErrorKind::NotFound =>
                 {
                     e.to_string()
                 }
@@ -285,5 +355,33 @@ mod tests {
             assert_eq!(r["content"][0]["text"], describe(&error));
             assert_eq!(s["hint"].is_string(), !report(&error).hint.is_empty());
         }
+    }
+
+    #[test]
+    fn partial_type_text_failure_reports_progress_and_forbids_blind_retry() {
+        let failed = partial_input(Error::Input("enigo".into()), 32, 100);
+        let r = report(&failed);
+        assert!(r.message.contains("32 of 100 characters"), "{}", r.message);
+        assert!(r.hint.contains("do not retry blindly"), "{}", r.hint);
+        assert!(!r.retryable);
+        // The inner hint survives, with the partial-input note appended.
+        let corner = report(&partial_input(Error::FailSafe(Point::new(0, 0)), 3, 9));
+        assert!(
+            corner
+                .hint
+                .starts_with("the cursor is on a primary-monitor corner")
+        );
+        assert!(corner.hint.contains("do not retry blindly"));
+        // Nothing sent yet: the original error (and its retryability) stays.
+        assert!(report(&partial_input(Error::Input("enigo".into()), 0, 100)).retryable);
+        // The stop latch keys on the plain variant.
+        assert!(matches!(
+            partial_input(Error::Stopped, 5, 10),
+            Error::Stopped
+        ));
+        // A cancelled run keeps its code but is no longer blindly retryable.
+        let cancelled = report(&partial_input(cancelled(), 5, 10));
+        assert_eq!(cancelled.code, ErrorCode::Cancelled);
+        assert!(!cancelled.retryable);
     }
 }
