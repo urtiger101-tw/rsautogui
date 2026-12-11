@@ -208,7 +208,7 @@ fn display_capture(
     check_max_width(a.max_width)?;
     let encoding = Encoding::parse(a.format.as_deref(), a.quality)?;
     check()?;
-    let frame = session.gui()?.screenshot_display_region(&display, region)?;
+    let frame = capture_region(session.gui()?, Some(&display), region)?;
     check()?;
     let image = agent_image(&frame, a.max_width)?;
     let id = session.next_capture_id()?;
@@ -453,6 +453,32 @@ mod tests {
         image_metadata(&mut metadata, &small, Rect::new(0, 0, 1000, 601));
         assert_eq!(metadata["image"], json!({"width":500,"height":301}));
         assert_eq!(metadata["scale"], json!(0.5));
+    }
+
+    /// Control-layer reads (capture, the locate poll's capture and scan) run
+    /// without `Settings::pause` and leave it unchanged; the library API
+    /// itself still pauses (SPEC §4.4).
+    #[test]
+    fn control_reads_skip_the_pause_and_restore_it() {
+        use autogui::{AutoGui, FakeBackend, Rgb};
+        use std::time::Duration;
+        let mut fake = FakeBackend::new(64, 48);
+        fake.screen.set_pixel(20, 10, Rgb::new(255, 0, 0)).unwrap();
+        let mut gui = AutoGui::with_fake(fake);
+        let pause = Duration::from_millis(300);
+        gui.settings_mut().pause = pause;
+        let start = Instant::now();
+        let frame = capture_region(&mut gui, None, Rect::new(16, 8, 8, 4)).unwrap();
+        let needle = frame.region(Rect::new(4, 2, 1, 1)).unwrap();
+        let region = Rect::new(0, 0, 64, 48);
+        let found = crate::cli::read_matches(&mut gui, None, region, &needle, None).unwrap();
+        // Before: three pauses (two captures and one scan), at least 900 ms.
+        assert!(start.elapsed() < pause, "{:?}", start.elapsed());
+        assert_eq!(found, vec![Rect::new(20, 10, 1, 1)]);
+        assert_eq!(gui.settings().pause, pause);
+        let start = Instant::now();
+        gui.screenshot_region(Rect::new(0, 0, 4, 4)).unwrap();
+        assert!(start.elapsed() >= pause);
     }
 
     /// cargo test --release -p autogui-control-core png_encode_bench -- --ignored --nocapture

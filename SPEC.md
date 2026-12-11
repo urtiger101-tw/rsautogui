@@ -233,6 +233,8 @@ impl AutoGui {
 
 `position()` / `size()` / `on_screen()` **不**睡 pause（對齊「讀狀態」），但仍建議做 failsafe 可配置；v1 規定：**只有寫入類與 locate/screenshot 睡 pause**。
 
+控制層（`autogui-control-core`，非 library API）的唯讀讀取：經 `cli::capture_region` 的擷取（`capture`、`display_capture`、指標 proof 的 32×32 驗證、`wait_change`、CLI `capture`）與 CLI／MCP 找圖輪詢的掃描，呼叫期間暫把 `pause` 設為 0、結束後還原（含 panic），fail-safe 檢查照常；送出輸入與改視窗仍睡 pause。上述 library 方法本身的行為不變。
+
 ---
 
 ## 5. 螢幕與滑鼠

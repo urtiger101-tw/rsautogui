@@ -156,15 +156,57 @@ pub(crate) fn screen_region(
         ))
 }
 
+/// Holds `Settings::pause` at zero for one control-layer read and restores
+/// it on drop, also on unwind. The library's fail-safe checks still run;
+/// input and window changes keep their pause.
+struct ReadWithoutPause<'a> {
+    gui: &'a mut AutoGui,
+    pause: Duration,
+}
+
+impl<'a> ReadWithoutPause<'a> {
+    fn new(gui: &'a mut AutoGui) -> Self {
+        let pause = std::mem::take(&mut gui.settings_mut().pause);
+        Self { gui, pause }
+    }
+}
+
+impl Drop for ReadWithoutPause<'_> {
+    fn drop(&mut self) {
+        self.gui.settings_mut().pause = self.pause;
+    }
+}
+
+/// Reads `region` (desktop physical pixels) without `Settings::pause`.
 pub(crate) fn capture_region(
     gui: &mut AutoGui,
     display: Option<&Display>,
     region: Rect,
 ) -> autogui::Result<Screenshot> {
+    let read = ReadWithoutPause::new(gui);
     match display {
-        Some(display) => gui.screenshot_display_region(display, region),
-        None => gui.screenshot_region(region),
+        Some(display) => read.gui.screenshot_display_region(display, region),
+        None => read.gui.screenshot_region(region),
     }
+}
+
+/// The read half of one locate poll: captures `region` and lists template
+/// matches, both without `Settings::pause`.
+pub(crate) fn read_matches(
+    gui: &mut AutoGui,
+    display: Option<&Display>,
+    region: Rect,
+    needle: &Screenshot,
+    confidence: Option<f32>,
+) -> autogui::Result<Vec<Rect>> {
+    let frame = capture_region(gui, display, region)?;
+    let options = LocateOptions {
+        confidence,
+        ..Default::default()
+    };
+    ReadWithoutPause::new(gui)
+        .gui
+        .locate_all(needle, &frame, &options)
 }
 
 pub(crate) fn scaled_template(path: &str, scale: f64) -> autogui::Result<Screenshot> {
@@ -200,12 +242,7 @@ pub(crate) fn locate_target(
         active(window)?;
         let window_rect = window.box_rect()?;
         let region = screen_region(gui, window, display)?;
-        let frame = capture_region(gui, display, region)?;
-        let options = LocateOptions {
-            confidence,
-            ..Default::default()
-        };
-        let matches = gui.locate_all(needle, &frame, &options)?;
+        let matches = read_matches(gui, display, region, needle, confidence)?;
         if window.is_active()? && window.box_rect()? == window_rect {
             if matches.len() > 1 {
                 return Err(Error::InvalidArgument(errors::AMBIGUOUS_IMAGE));
