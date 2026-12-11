@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Internal: `action_log.rs` is split into `redact` and `clock` submodules, and the `mcp/session.rs` tests move to `mcp/session/tests.rs` (the error-mapping tests to `mcp/errors.rs`). This completes the split shipped in 0.6.0, which divided `uia`, `uia_win`, the `locate` tests, `commands/ui`, `mcp/ui`, `overlay`, `commands/session` and the protocol `server` into submodules. No behaviour change.
+
 ## 0.6.0 — 2026-12-11
 
 ### Added
