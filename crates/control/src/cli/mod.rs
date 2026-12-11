@@ -41,7 +41,8 @@ fn number(value: Option<&String>, default: f64) -> autogui::Result<f64> {
     Ok(value)
 }
 
-/// Splits "--process <name>" and "--foreground" from positional arguments.
+/// Splits "--process <name>", "--foreground" and "--titled-only" from positional
+/// arguments. Any other `--flag` is a usage error (exit 2) instead of a title.
 fn parse_filter(args: &[String]) -> autogui::Result<(desktop::WindowFilter, Vec<String>)> {
     let mut filter = desktop::WindowFilter::default();
     let mut positional = Vec::new();
@@ -55,10 +56,23 @@ fn parse_filter(args: &[String]) -> autogui::Result<(desktop::WindowFilter, Vec<
                 filter.process = Some(name.clone());
             }
             "--foreground" => filter.foreground = true,
+            "--titled-only" => filter.titled_only = true,
+            flag if flag.starts_with("--") => {
+                return Err(Error::InvalidArgument(
+                    "unknown option for list/wait; use --help",
+                ));
+            }
             _ => positional.push(arg.clone()),
         }
     }
     Ok((filter, positional))
+}
+
+/// Tells the user on stderr (stdout stays parseable) when nothing matched.
+fn note_no_match(windows: &[Window]) {
+    if windows.is_empty() && !quiet() {
+        eprintln!("{}", tr!("no windows match", "沒有符合的視窗"));
+    }
 }
 
 fn print_windows(windows: &[Window]) -> autogui::Result<()> {
@@ -327,19 +341,21 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
         if command == "list" {
             if positional.len() > 1 {
                 return Err(Error::InvalidArgument(
-                    "list [title] [--process name] [--foreground]",
+                    "list [title] [--process name] [--foreground] [--titled-only]",
                 ));
             }
             let filter = desktop::WindowFilter {
                 title: positional.first().cloned(),
                 ..filter
             };
-            print_windows(&desktop::list(&mut gui, &filter)?)?;
+            let windows = desktop::list(&mut gui, &filter)?;
+            print_windows(&windows)?;
+            note_no_match(&windows);
             return Ok(());
         }
         if positional.len() > 3 {
             return Err(Error::InvalidArgument(
-                "wait <title> [present|absent|foreground] [timeout] [--process name]",
+                "wait <title> [present|absent|foreground] [timeout] [--process name] [--titled-only]",
             ));
         }
         let state = positional
@@ -368,10 +384,10 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
             &|| Ok(()),
         )?;
         print_windows(&found)?;
+        note_no_match(&found);
         return Ok(());
     }
-    let window = unique_window(&mut gui, &args[1])?;
-    // Validate image and numeric arguments before changing foreground focus.
+    // Validate image and numeric arguments before the window lookup and any focus change.
     let prepared = if command == "click" || command == "locate" {
         let confidence = if args.get(3).is_some_and(|s| s == "exact") {
             None
@@ -399,6 +415,7 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
     } else {
         None
     };
+    let window = unique_window(&mut gui, &args[1])?;
     window.activate()?;
     active(&window)?;
     match command {
@@ -533,5 +550,36 @@ pub fn main() {
     let code = run_cli();
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_filter_accepts_known_flags() {
+        let (filter, positional) = parse_filter(&strings(&[
+            "Note",
+            "--process",
+            "notepad",
+            "--foreground",
+            "--titled-only",
+        ]))
+        .unwrap();
+        assert_eq!(positional, ["Note"]);
+        assert_eq!(filter.process.as_deref(), Some("notepad"));
+        assert!(filter.foreground && filter.titled_only);
+    }
+
+    #[test]
+    fn parse_filter_rejects_unknown_flags() {
+        let error = parse_filter(&strings(&["--proccess", "notepad"])).unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument(_)));
+        assert_eq!(errors::exit_code(&error), 2);
     }
 }

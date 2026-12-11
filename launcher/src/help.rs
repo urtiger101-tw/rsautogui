@@ -64,13 +64,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "list",
-        usage: "list [title] [--process name] [--foreground]",
+        usage: "list [title] [--process name] [--foreground] [--titled-only]",
         summary: t("List visible windows", "列出可見視窗"),
         example: "list notepad --foreground",
     },
     CommandSpec {
         name: "wait",
-        usage: "wait <title> [present|absent|foreground] [timeout] [--process name]",
+        usage: "wait <title> [present|absent|foreground] [timeout] [--process name] [--titled-only]",
         summary: t(
             "Wait for a window state (default present, 10 s)",
             "等待視窗狀態（預設 present，10 秒）",
@@ -330,8 +330,8 @@ const EXIT_CODES: &[(&str, Text)] = &[
     (
         "5",
         t(
-            "environment blocked / doctor fail",
-            "環境受阻 / doctor 有失敗項",
+            "environment blocked, doctor fail, or stopped by Ctrl+Alt+F12",
+            "環境受阻、doctor 有失敗項，或被 Ctrl+Alt+F12 緊急停止",
         ),
     ),
     ("6", t("fail-safe triggered", "觸發 fail-safe")),
