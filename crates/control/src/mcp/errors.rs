@@ -61,6 +61,11 @@ pub fn report(error: &Error) -> ToolError {
                 .with_hint("this server was started by a vision delegate: answer from the screenshot you were given and do not try to act")
                 .with_retryable(false);
         }
+        Error::PermissionDenied(m) if m.contains("another window covers") => {
+            return ToolError::new(ErrorCode::PermissionDenied, message)
+                .with_hint("a window in front of the target would be captured or clicked instead; ask the user to move or minimize it, or use display_capture only if a whole-screen capture is intended")
+                .with_retryable(false);
+        }
         Error::PermissionDenied(m) if m.contains("SetForegroundWindow") => {
             return ToolError::new(ErrorCode::PermissionDenied, message)
                 .with_hint("Windows foreground lock or an elevated (administrator) window refused focus; retry window_control activate, or use display_capture then click_at with display to click the window directly")

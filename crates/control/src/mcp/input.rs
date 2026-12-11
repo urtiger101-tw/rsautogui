@@ -1,5 +1,6 @@
 //! Capture-bound pointer input and bounded Unicode text batches.
-use crate::cli::{active, capture_region};
+use crate::cli::capture_region;
+use crate::cover::{Target, require_points_shown, visible_geometry};
 use autogui::{AutoGui, Display, Error, MouseButton, Point, Rect, Result, Screenshot, Window};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ pub(super) struct CaptureProof {
     pub id: String,
     pub target: Option<String>,
     pub display: Option<String>,
-    /// Window proofs: the target's visible frame ([`visible_bounds`]).
+    /// Window proofs: the target's visible frame (`cover::Target::visible_bounds`).
     /// Display proofs: the captured region.
     pub bounds: Rect,
     /// The captured desktop region: `bounds` clipped to the display.
@@ -118,6 +119,19 @@ impl CaptureProof {
         point: Point,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        let target = window.map(|w| w as &dyn Target);
+        self.verify_on(gui, target, display, point, check)
+    }
+
+    /// [`verify`](Self::verify) against any [`Target`] (tests inject one).
+    fn verify_on(
+        &self,
+        gui: &mut AutoGui,
+        window: Option<&dyn Target>,
+        display: Option<&Display>,
+        point: Point,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         check()?;
         self.fresh()?;
         if let Some(display) = display {
@@ -126,7 +140,7 @@ impl CaptureProof {
         // Display-level proofs have no window; foreground/geometry checks apply
         // only to window proofs. Freshness, display and pixels apply to both.
         if let Some(window) = window {
-            active(window)?;
+            window.active()?;
             if visible_geometry(gui, window, display)? != (self.bounds, self.region) {
                 return Err(Error::InvalidArgument(
                     "window/display geometry changed; capture again",
@@ -142,15 +156,15 @@ impl CaptureProof {
         check()?;
         self.fresh()?;
         if let Some(window) = window {
-            active(window)?;
-            if visible_bounds(window)? != self.bounds {
+            window.active()?;
+            if window.visible_bounds()? != self.bounds {
                 return Err(Error::InvalidArgument(
                     "window moved before input; capture again",
                 ));
             }
-            // The hit test ui_click uses: input at `point` must reach the
-            // target (or a popup of its own), not a window in front of it.
-            require_shown(window, &[point], COVERED_INPUT)?;
+            // Nothing in front may show at or receive `point` (z-order walk
+            // and the hit test ui_click uses).
+            require_points_shown(window, &[point], COVERED_INPUT)?;
         }
         if let Some(display) = display {
             display.validate()?;
@@ -159,225 +173,9 @@ impl CaptureProof {
     }
 }
 
-/// `capture` refused: part of the region would show another window.
-pub(super) const COVERED_CAPTURE: &str = "another window covers the target window; bring it to the front, or use display_capture deliberately";
-/// Pointer input refused at commit time: the point belongs to another window.
-pub(super) const COVERED_INPUT: &str =
+/// Pointer input refused: the point shows or belongs to another window.
+pub(crate) const COVERED_INPUT: &str =
     "another window covers the input point; bring the target to the front, then capture again";
-
-/// Sample points per axis that a window capture hit-tests.
-const COVER_GRID: i64 = 7;
-/// Distance of the outer sample rows and columns from the region's edges
-/// (less on short axes): clear of a neighbour's invisible resize border
-/// (7 px at 100% DPI, 11 px at 150%) and of an auto-hide taskbar's strip.
-const COVER_INSET: i64 = 24;
-
-/// The top-level window hit-tested at a point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RootAt {
-    pub hwnd: isize,
-    /// End of its owner chain (`GA_ROOTOWNER`); itself when unowned.
-    pub root_owner: isize,
-    /// Its UI thread.
-    pub thread: u32,
-    /// A classic popup menu window (class `#32768`).
-    pub menu: bool,
-}
-
-/// Whether the window hit-tested at a point shows the target's own content:
-/// the target, a window it owns (dialog, tooltip, dropdown), or a popup menu
-/// of the target's UI thread. Anything else covers the target, including
-/// another window of the same process; no window at all counts as covered.
-/// Hidden, cloaked and click-through windows (AutoGui's notice and marker)
-/// are skipped by the hit test itself and so never cover.
-pub(super) fn shows_target(root: Option<RootAt>, target: isize, target_thread: u32) -> bool {
-    root.is_some_and(|r| {
-        r.hwnd == target
-            || r.root_owner == target
-            || (r.menu && target_thread != 0 && r.thread == target_thread)
-    })
-}
-
-/// Up to [`COVER_GRID`] distinct, evenly spaced coordinates of one axis,
-/// from [`COVER_INSET`] px inside one edge to the same inside the other.
-fn sample_axis(start: i32, len: i32) -> Vec<i32> {
-    let len = i64::from(len.max(1));
-    let inset = COVER_INSET.min((len - 1) / 2);
-    let low = i64::from(start) + inset;
-    let high = i64::from(start) + len - 1 - inset;
-    let mut axis: Vec<i32> = (0..COVER_GRID)
-        .map(|i| low + (high - low) * i / (COVER_GRID - 1))
-        .filter_map(|v| i32::try_from(v).ok())
-        .collect();
-    axis.dedup();
-    axis
-}
-
-/// The grid of desktop points a window capture hit-tests inside `region`.
-pub(super) fn sample_points(region: Rect) -> Vec<Point> {
-    let xs = sample_axis(region.left, region.width);
-    sample_axis(region.top, region.height)
-        .into_iter()
-        .flat_map(|y| xs.iter().map(move |&x| Point::new(x, y)))
-        .collect()
-}
-
-/// The first of `points` whose hit-tested window does not show the target.
-pub(super) fn first_covered(
-    points: &[Point],
-    target: isize,
-    target_thread: u32,
-    mut root_at: impl FnMut(Point) -> Option<RootAt>,
-) -> Option<Point> {
-    points
-        .iter()
-        .copied()
-        .find(|&p| !shows_target(root_at(p), target, target_thread))
-}
-
-/// Refuses with `PermissionDenied(message)` when any of `points` (desktop
-/// physical pixels) hit-tests to a window that does not show `window`.
-pub(super) fn require_shown(
-    window: &Window,
-    points: &[Point],
-    message: &'static str,
-) -> Result<()> {
-    let target = window.hwnd();
-    let thread = win::window_thread(target);
-    match first_covered(points, target, thread, |p| win::root_at(p, target)) {
-        None => Ok(()),
-        Some(_) => Err(Error::PermissionDenied(message)),
-    }
-}
-
-/// The visible frame: DWM's extended frame bounds when they are non-empty
-/// and inside `rect` (GetWindowRect), else `rect`. GetWindowRect includes
-/// the invisible resize borders (and, maximized, a strip past the monitor),
-/// where the windows behind show through.
-pub(super) fn visible_frame(frame: Option<Rect>, rect: Rect) -> Rect {
-    match frame {
-        Some(f) if f.width > 0 && f.height > 0 && rect.intersect(&f) == Some(f) => f,
-        _ => rect,
-    }
-}
-
-/// `window`'s visible frame in desktop physical pixels ([`visible_frame`]).
-/// `Window::box_rect` keeps GetWindowRect for every other caller.
-pub(super) fn visible_bounds(window: &Window) -> Result<Rect> {
-    let rect = window.box_rect()?;
-    Ok(visible_frame(win::frame_bounds(window.hwnd()), rect))
-}
-
-/// A window capture's geometry: the visible frame and its part on `display`
-/// (default: the primary screen), which is the captured region.
-pub(super) fn visible_geometry(
-    gui: &AutoGui,
-    window: &Window,
-    display: Option<&Display>,
-) -> Result<(Rect, Rect)> {
-    let bounds = visible_bounds(window)?;
-    let screen = if let Some(display) = display {
-        display.validate()?;
-        display.bounds()
-    } else {
-        let size = gui.size()?;
-        Rect::new(0, 0, size.width, size.height)
-    };
-    let region = bounds.intersect(&screen).ok_or(Error::InvalidArgument(
-        "target window is outside the selected display (default: primary)",
-    ))?;
-    Ok((bounds, region))
-}
-
-#[cfg(windows)]
-mod win {
-    use super::{Point, Rect, RootAt};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GA_ROOTOWNER, GetAncestor, GetClassNameW, GetWindowThreadProcessId,
-    };
-
-    /// The UI thread of `hwnd`, or 0 when the handle is gone.
-    pub(super) fn window_thread(hwnd: isize) -> u32 {
-        // SAFETY: GetWindowThreadProcessId takes the HWND by value, accepts a
-        // null process-id pointer and returns 0 for invalid handles.
-        unsafe { GetWindowThreadProcessId(hwnd as HWND, std::ptr::null_mut()) }
-    }
-
-    /// The top-level window hit-tested at `point`; owner, thread and class
-    /// are read only when it is not `target`.
-    pub(super) fn root_at(point: Point, target: isize) -> Option<RootAt> {
-        let hwnd = crate::commands::ui::root_window_at(point)?;
-        if hwnd == target {
-            return Some(RootAt {
-                hwnd,
-                root_owner: hwnd,
-                thread: 0,
-                menu: false,
-            });
-        }
-        let handle = hwnd as HWND;
-        let mut class = [0u16; 8];
-        // SAFETY: all three are queries on a handle value that fail cleanly
-        // (null or 0) if the window has gone; `class` is a live buffer of
-        // exactly `class.len()` u16s and GetClassNameW writes at most that
-        // many, including the terminator.
-        let (root_owner, thread, len) = unsafe {
-            (
-                GetAncestor(handle, GA_ROOTOWNER),
-                GetWindowThreadProcessId(handle, std::ptr::null_mut()),
-                GetClassNameW(handle, class.as_mut_ptr(), class.len() as i32),
-            )
-        };
-        let name = usize::try_from(len).map_or(&class[..0], |n| &class[..n.min(class.len())]);
-        Some(RootAt {
-            hwnd,
-            root_owner: root_owner as isize,
-            thread,
-            menu: name.iter().copied().eq("#32768".encode_utf16()),
-        })
-    }
-
-    /// DWMWA_EXTENDED_FRAME_BOUNDS (always physical pixels), if DWM has them.
-    pub(super) fn frame_bounds(hwnd: isize) -> Option<Rect> {
-        let mut rect = RECT::default();
-        // SAFETY: `rect` is a live, writable RECT and the size passed is
-        // exactly its size, as DWMWA_EXTENDED_FRAME_BOUNDS requires; the call
-        // fails cleanly (non-zero HRESULT) for invalid handles.
-        let hr = unsafe {
-            DwmGetWindowAttribute(
-                hwnd as HWND,
-                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&mut rect as *mut RECT).cast(),
-                std::mem::size_of::<RECT>() as u32,
-            )
-        };
-        (hr == 0).then(|| {
-            Rect::new(
-                rect.left,
-                rect.top,
-                rect.right.saturating_sub(rect.left),
-                rect.bottom.saturating_sub(rect.top),
-            )
-        })
-    }
-}
-
-#[cfg(not(windows))]
-mod win {
-    use super::{Point, Rect, RootAt};
-
-    pub(super) fn window_thread(_: isize) -> u32 {
-        0
-    }
-    pub(super) fn root_at(_: Point, _: isize) -> Option<RootAt> {
-        None
-    }
-    pub(super) fn frame_bounds(_: isize) -> Option<Rect> {
-        None
-    }
-}
 
 /// Parses the optional pointer button name; default left.
 pub(super) fn button(name: Option<&str>) -> Result<MouseButton> {
@@ -614,297 +412,48 @@ mod tests {
         assert_eq!(drag_path(start, end, 0), vec![end]);
     }
 
+    /// Review finding 4: the commit-time coverage check of a window proof
+    /// (injected target; fake screen of the same pixels as the proof).
     #[test]
-    fn sample_grid_stays_inside_the_region_and_clear_of_its_edges() {
-        let region = Rect::new(-1000, 50, 1000, 601);
-        let points = sample_points(region);
-        assert_eq!(points.len(), 49);
-        assert!(points.iter().all(|p| region.contains(p.x, p.y)));
-        let xs: Vec<i32> = points.iter().map(|p| p.x).collect();
-        let ys: Vec<i32> = points.iter().map(|p| p.y).collect();
-        assert_eq!(xs.iter().min(), Some(&-976));
-        assert_eq!(xs.iter().max(), Some(&-25));
-        assert_eq!(ys.iter().min(), Some(&74));
-        assert_eq!(ys.iter().max(), Some(&626));
-        // The centre row and column are sampled.
-        assert!(points.contains(&Point::new(-501, 350)));
-        // Short axes keep fewer, distinct points that are still inside.
-        for (width, height, count) in [(1, 1, 1), (2, 1, 2), (10, 3, 2), (40, 33, 2), (60, 100, 49)]
-        {
-            let region = Rect::new(5, 7, width, height);
-            let points = sample_points(region);
-            assert_eq!(points.len(), count, "{width}x{height}");
-            assert!(points.iter().all(|p| region.contains(p.x, p.y)));
-            let mut unique = points.clone();
-            unique.dedup();
-            assert_eq!(unique, points);
-        }
-    }
-
-    const TARGET: isize = 0x1000;
-    const TARGET_THREAD: u32 = 77;
-
-    fn root(hwnd: isize, root_owner: isize, thread: u32, menu: bool) -> Option<RootAt> {
-        Some(RootAt {
-            hwnd,
-            root_owner,
-            thread,
-            menu,
-        })
-    }
-
-    #[test]
-    fn only_the_target_and_its_own_popups_show_the_target() {
-        let shows = |r| shows_target(r, TARGET, TARGET_THREAD);
-        assert!(shows(root(TARGET, TARGET, 0, false)));
-        // A dialog, tooltip or dropdown owned by the target.
-        assert!(shows(root(0x2000, TARGET, 5, false)));
-        // A popup menu opened by the target's UI thread.
-        assert!(shows(root(0x2000, 0x2000, TARGET_THREAD, true)));
-        // Another app's window (a Remote Desktop session, a toast).
-        assert!(!shows(root(0x3000, 0x3000, 9, false)));
-        // Another top-level window of the same app and thread.
-        assert!(!shows(root(0x3000, 0x3000, TARGET_THREAD, false)));
-        // A menu of another thread, and a window owned by someone else.
-        assert!(!shows(root(0x3000, 0x3000, 9, true)));
-        assert!(!shows(root(0x3000, 0x4000, TARGET_THREAD, false)));
-        // No window at the point, or the target's thread is unknown.
-        assert!(!shows(None));
-        assert!(!shows_target(root(0x2000, 0x2000, 0, true), TARGET, 0));
-    }
-
-    /// Injected hit tests stand in for WindowFromPoint: `cover` is the rect
-    /// of a window in front of a 1600x900 target at (100, 100).
-    #[test]
-    fn a_window_in_front_of_any_part_of_the_capture_is_found() {
-        let region = Rect::new(100, 100, 1600, 900);
-        let points = sample_points(region);
-        let other = root(0x3000, 0x3000, 9, false);
-        let hit = |cover: Rect, front: Option<RootAt>| {
-            first_covered(&points, TARGET, TARGET_THREAD, |p| {
-                if cover.contains(p.x, p.y) {
-                    front
-                } else {
-                    root(TARGET, TARGET, 0, false)
-                }
-            })
+    fn verify_refuses_a_covered_input_point_and_checks_it_last() {
+        use crate::cover::fake::FakeTarget;
+        let p = CaptureProof {
+            id: "c1".into(),
+            target: Some("w1-0".into()),
+            display: None,
+            bounds: Rect::new(10, 10, 100, 80),
+            region: Rect::new(10, 10, 100, 80),
+            frame: Screenshot::solid(100, 80, Rgb::new(0, 0, 0)),
+            image: (100, 80),
+            taken: Instant::now(),
         };
-        let nothing = Rect::new(0, 0, 0, 0);
-        assert_eq!(hit(nothing, other), None);
-        // A full-screen remote session in front.
-        assert!(hit(Rect::new(0, 0, 1920, 1080), other).is_some());
-        // A 360x100 notification toast over the bottom-right corner.
-        let toast = Rect::new(1350, 890, 360, 100);
-        let found = hit(toast, other).unwrap();
-        assert!(toast.contains(found.x, found.y));
-        // A window covering only the left third.
-        assert!(hit(Rect::new(0, 0, 640, 1080), other).is_some());
-        // The target's own dialog and menu do not count.
+        let point = p.point(Some("w1-0"), None, "c1", 50, 40).unwrap();
+        let mut gui = AutoGui::with_fake(autogui::FakeBackend::new(200, 150));
+        let clear = FakeTarget::new(p.bounds, None);
+        p.verify_on(&mut gui, Some(&clear), None, point, &|| Ok(()))
+            .unwrap();
+        assert_eq!(clear.checks.get(), 1);
+        let (areas, sliver, points) = clear.seen.borrow()[0].clone();
         assert_eq!(
-            hit(
-                Rect::new(500, 300, 400, 300),
-                root(0x2000, TARGET, 5, false)
-            ),
-            None
-        );
-        let menu = root(0x2000, 0x2000, TARGET_THREAD, true);
-        assert_eq!(hit(Rect::new(120, 130, 300, 500), menu), None);
-        // An unreadable point refuses rather than allows.
-        assert!(hit(Rect::new(0, 0, 400, 400), None).is_some());
-        // A one-pixel strip along the edge (auto-hide taskbar) is not sampled.
-        assert_eq!(hit(Rect::new(0, 998, 1920, 2), other), None);
-    }
-
-    #[test]
-    fn visible_frame_prefers_dwm_bounds_inside_the_window_rect() {
-        // Maximized: GetWindowRect reaches 8 px past a 1920x1040 work area.
-        let maximized = Rect::new(-8, -8, 1936, 1056);
-        let frame = Rect::new(0, 0, 1920, 1040);
-        assert_eq!(visible_frame(Some(frame), maximized), frame);
-        // Normal window: 7 px invisible borders left, right and bottom.
-        let normal = Rect::new(93, 50, 814, 607);
-        assert_eq!(
-            visible_frame(Some(Rect::new(100, 50, 800, 600)), normal),
-            Rect::new(100, 50, 800, 600)
-        );
-        // No DWM bounds, empty ones, or ones outside GetWindowRect: fall back.
-        for bad in [
-            None,
-            Some(Rect::new(100, 50, 0, 600)),
-            Some(Rect::new(90, 50, 800, 600)),
-            Some(Rect::new(2000, 2000, 10, 10)),
-        ] {
-            assert_eq!(visible_frame(bad, normal), normal, "{bad:?}");
-        }
-    }
-
-    /// A window this test thread creates and destroys; it is shown only when
-    /// asked, never activated, and gets no input.
-    #[cfg(windows)]
-    struct TestWindow(windows_sys::Win32::Foundation::HWND);
-
-    #[cfg(windows)]
-    impl TestWindow {
-        fn new(ex: u32, style: u32, rect: Rect, owner: isize, cloak: bool, show: bool) -> Self {
-            use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, LWA_ALPHA, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
-                ShowWindow, WS_EX_LAYERED,
-            };
-            /// SS_NOTIFY: a STATIC without it answers HTTRANSPARENT to hit tests.
-            const SS_NOTIFY: u32 = 0x100;
-            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-            // SAFETY: `class` is a NUL-terminated UTF-16 buffer that outlives
-            // the call; null title, menu, instance and param are allowed and
-            // `owner` is null or a live window of this thread.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    ex,
-                    class.as_ptr(),
-                    std::ptr::null(),
-                    style | SS_NOTIFY,
-                    rect.left,
-                    rect.top,
-                    rect.width,
-                    rect.height,
-                    owner as _,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            assert!(!hwnd.is_null());
-            let window = Self(hwnd);
-            // SAFETY: `hwnd` is this thread's live window; `one` is a valid
-            // 4-byte BOOL for DWMWA_CLOAK and outlives the call.
-            unsafe {
-                if ex & WS_EX_LAYERED != 0 {
-                    SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-                }
-                if cloak {
-                    let one = 1i32;
-                    let hr = DwmSetWindowAttribute(
-                        hwnd,
-                        DWMWA_CLOAK as u32,
-                        (&one as *const i32).cast(),
-                        4,
-                    );
-                    assert_eq!(hr, 0);
-                }
-                if show {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                }
-            }
-            window
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for TestWindow {
-        fn drop(&mut self) {
-            // SAFETY: created by this test thread and destroyed once, here.
-            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
-        }
-    }
-
-    /// A hidden captioned window: GetWindowRect includes the invisible resize
-    /// borders, the visible frame does not (live B2). Nothing is shown.
-    #[cfg(windows)]
-    #[test]
-    fn visible_frame_of_a_captioned_window_drops_the_invisible_borders() {
-        use windows_sys::Win32::Foundation::RECT;
-        use windows_sys::Win32::UI::HiDpi::{
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, WS_OVERLAPPEDWINDOW};
-        // SAFETY: changes only this test thread's DPI context, like DpiGuard.
-        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let rect = Rect::new(300, 300, 400, 300);
-        let window = TestWindow::new(0, WS_OVERLAPPEDWINDOW, rect, 0, false, false);
-        let mut r = RECT::default();
-        // SAFETY: `r` is a live, writable RECT and the window is alive.
-        assert_ne!(unsafe { GetWindowRect(window.0, &mut r) }, 0);
-        let outer = Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
-        assert_eq!(outer, rect);
-        let Some(frame) = win::frame_bounds(window.0 as isize) else {
-            return; // no DWM frame data: capture keeps GetWindowRect
-        };
-        let visible = visible_frame(Some(frame), outer);
-        assert_eq!(visible, frame);
-        assert_eq!(visible.top, outer.top, "{visible:?} in {outer:?}");
-        assert!(visible.left > outer.left && visible.right() < outer.right());
-        assert!(visible.bottom() < outer.bottom());
-    }
-
-    /// Real hit tests against windows this test creates; it sends no input
-    /// and changes no focus (no-activate windows). Fails if another topmost
-    /// window already covers (40, 400)..(280, 560) in this thread's units.
-    /// cargo test -p autogui-control-core covering_windows_on_the_real_desktop -- --ignored --nocapture
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "shows small no-activate topmost windows for under a second"]
-    fn covering_windows_on_the_real_desktop() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
-        };
-        let gui = autogui::AutoGui::with_fake(autogui::FakeBackend::new(1, 1));
-        let find = |window: &TestWindow| {
-            gui.get_all_windows()
-                .unwrap()
-                .into_iter()
-                .find(|w| w.hwnd() == window.0 as isize)
-                .unwrap()
-        };
-        let quiet = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let area = Rect::new(40, 400, 240, 160);
-        let target = TestWindow::new(quiet, WS_POPUP, area, 0, false, true);
-        let window = find(&target);
-        let bounds = visible_bounds(&window).unwrap();
-        assert_eq!(bounds.intersect(&window.box_rect().unwrap()), Some(bounds));
-        let points = sample_points(bounds);
-        assert!(require_shown(&window, &points, COVERED_CAPTURE).is_ok());
-        let start = Instant::now();
-        for _ in 0..20 {
-            require_shown(&window, &points, COVERED_CAPTURE).unwrap();
-        }
-        println!(
-            "require_shown over {} points: {:.3} ms per check",
-            points.len(),
-            start.elapsed().as_secs_f64() * 1000.0 / 20.0
-        );
-        // Creation uses this thread's (possibly DPI-scaled) coordinates; hit
-        // tests use the physical bounds read back.
-        let right = Rect::new(160, 400, 120, 160);
-        {
-            let front = TestWindow::new(quiet, WS_POPUP, right, 0, false, true);
-            let covered = visible_bounds(&find(&front)).unwrap();
-            let inside = autogui::center(covered);
-            let outside = Point::new((bounds.left + covered.left) / 2, inside.y);
-            println!("target {bounds:?}, front {covered:?}");
-            assert!(matches!(
-                require_shown(&window, &points, COVERED_CAPTURE),
-                Err(Error::PermissionDenied(COVERED_CAPTURE))
-            ));
-            assert!(require_shown(&window, &[inside], COVERED_INPUT).is_err());
-            assert!(require_shown(&window, &[outside], COVERED_INPUT).is_ok());
-        }
-        for (label, ex, owner, cloak) in [
+            (areas, sliver, points),
             (
-                "click-through layered",
-                quiet | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-                0,
-                false,
-            ),
-            ("cloaked", quiet, 0, true),
-            ("owned by the target", quiet, target.0 as isize, false),
-        ] {
-            let _front = TestWindow::new(ex, WS_POPUP, right, owner, cloak, true);
-            assert!(
-                require_shown(&window, &points, COVERED_CAPTURE).is_ok(),
-                "{label}"
-            );
-        }
+                vec![Rect::new(60, 50, 1, 1)],
+                crate::cover::Purpose::Input,
+                vec![point]
+            )
+        );
+        let covered = FakeTarget::new(p.bounds, Some(1));
+        assert!(matches!(
+            p.verify_on(&mut gui, Some(&covered), None, point, &|| Ok(())),
+            Err(Error::PermissionDenied(COVERED_INPUT))
+        ));
+        // A moved window fails before the coverage check.
+        let moved = FakeTarget::new(Rect::new(11, 10, 100, 80), None);
+        assert!(
+            p.verify_on(&mut gui, Some(&moved), None, point, &|| Ok(()))
+                .is_err()
+        );
+        assert_eq!(moved.checks.get(), 0);
     }
 
     #[test]

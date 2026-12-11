@@ -1,13 +1,12 @@
 //! `capture` and `display_capture`: lossless PNG (or opt-in JPEG) results,
 //! `max_width` scaling, Set-of-Mark overlays and the single-use capture
 //! proof for pointer tools.
-use super::input::{
-    COVERED_CAPTURE, CaptureProof, require_shown, sample_points, visible_bounds, visible_geometry,
-};
+use super::input::CaptureProof;
 use super::marks;
 use super::session::{Session, decode, rect};
 use super::ui;
 use crate::cli::{active, capture_region};
+use crate::cover::{Target as _, read_uncovered, visible_geometry};
 use autogui::{Error, Rect, Result, Screenshot};
 use base64::Engine;
 use serde::Deserialize;
@@ -259,18 +258,14 @@ fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -
     // Privacy: never return another window's pixels as the target's. A
     // window in front (another app, a remote session) refuses the capture,
     // checked before and again after the pixels are read.
-    let samples = sample_points(region);
-    require_shown(&window, &samples, COVERED_CAPTURE)?;
-    let frame = capture_region(session.gui()?, display.as_ref(), region)?;
-    active(&window)?;
-    require_shown(&window, &samples, COVERED_CAPTURE)?;
+    let frame = read_uncovered(session.gui()?, &window, display.as_ref(), region)?;
     let snapshot = if marked {
         check()?;
         Some(ui::snapshot_for_marks(session, &window, check)?)
     } else {
         None
     };
-    if bounds != visible_bounds(&window)? {
+    if bounds != window.visible_bounds()? {
         return Err(Error::InvalidArgument("window moved during capture; retry"));
     }
     check()?;
@@ -488,6 +483,24 @@ mod tests {
         let start = Instant::now();
         gui.screenshot_region(Rect::new(0, 0, 4, 4)).unwrap();
         assert!(start.elapsed() >= pause);
+    }
+
+    /// Covered targets get a non-retryable refusal with a recovery hint.
+    #[test]
+    fn covered_refusals_are_not_retryable_and_explain_why() {
+        for message in [
+            crate::cover::COVERED_CAPTURE,
+            super::super::input::COVERED_INPUT,
+            crate::cover::COVERED_IMAGE,
+        ] {
+            let report = crate::mcp::errors::report(&Error::PermissionDenied(message));
+            assert_eq!(report.code, autogui_protocol::ErrorCode::PermissionDenied);
+            assert!(!report.retryable, "{message}");
+            assert!(
+                report.text().contains("a window in front of the target"),
+                "{message}"
+            );
+        }
     }
 
     /// cargo test --release -p autogui-control-core png_encode_bench -- --ignored --nocapture

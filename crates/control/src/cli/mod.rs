@@ -3,6 +3,7 @@ use autogui::{AutoGui, Display, Error, LocateOptions, Point, Rect, Screenshot, W
 use std::time::{Duration, Instant};
 
 use crate::commands::{display as display_command, screensaver, session, window as window_command};
+use crate::cover::{self, Target};
 use crate::desktop;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -240,10 +241,10 @@ pub(crate) fn locate_target(
     loop {
         check_cancelled()?;
         active(window)?;
-        let window_rect = window.box_rect()?;
-        let region = screen_region(gui, window, display)?;
+        // The visible frame only, like capture.
+        let (window_rect, region) = cover::visible_geometry(gui, window, display)?;
         let matches = read_matches(gui, display, region, needle, confidence)?;
-        if window.is_active()? && window.box_rect()? == window_rect {
+        if window.is_active()? && window.visible_bounds()? == window_rect {
             if matches.len() > 1 {
                 return Err(Error::InvalidArgument(errors::AMBIGUOUS_IMAGE));
             }
@@ -440,8 +441,9 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
     active(&window)?;
     match command {
         "capture" => {
-            let region = screen_region(&gui, &window, display.as_ref())?;
-            capture_region(&mut gui, display.as_ref(), region)?.save(&args[2])?;
+            // Like MCP capture: the visible frame, refused when covered.
+            let (_, region) = cover::visible_geometry(&gui, &window, display.as_ref())?;
+            cover::read_uncovered(&mut gui, &window, display.as_ref(), region)?.save(&args[2])?;
             if json_output() {
                 println!(
                     "{}",
@@ -510,18 +512,20 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
                     },
                 )?;
                 active(&window)?;
-                if window.box_rect()? != captured_window {
+                if window.visible_bounds()? != captured_window {
                     return Err(Error::InvalidArgument(errors::WINDOW_MOVED));
                 }
                 if let Some(display) = &display {
                     gui.move_to_display(display, point)?;
                     active(&window)?;
                     display.validate()?;
-                    if window.box_rect()? != captured_window || gui.position()? != point {
+                    if window.visible_bounds()? != captured_window || gui.position()? != point {
                         return Err(Error::InvalidArgument(errors::CURSOR_MOVED));
                     }
+                    cover::require_points_shown(&window, &[point], cover::COVERED_IMAGE)?;
                     gui.click()?;
                 } else {
+                    cover::require_points_shown(&window, &[point], cover::COVERED_IMAGE)?;
                     gui.click_xy(point.x, point.y)?;
                 }
             }

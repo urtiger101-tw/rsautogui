@@ -3,6 +3,7 @@
 pub(crate) mod action_log;
 pub mod cli;
 pub(crate) mod commands;
+pub(crate) mod cover;
 pub(crate) mod desktop;
 #[cfg(feature = "agent")]
 pub(crate) mod marker;

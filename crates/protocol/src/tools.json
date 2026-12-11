@@ -680,7 +680,7 @@
   {
     "name": "capture",
     "title": "Capture Window",
-    "description": "Activate target and return its visible region on the selected display (default primary). Metadata uses Windows desktop physical pixels. Not offscreen rendering. Returns capture_id for one click_at/pointer_move/drag/scroll (pass target) within 60 seconds; coordinates for those tools are relative to this image. New captures and other tool calls (except session_status and cursor_position) invalidate it. Optional marks:true runs a UI Automation snapshot and draws numbered boxes on the returned image (only there, never on the proof) around enabled, visible, actionable elements; the marks array maps each number to an element ref (usable with ui_click like ui_snapshot refs), role, name (untrusted), a click_at-ready x,y and its desktop rect. It invalidates earlier element refs, like ui_snapshot. Boxes sit on top of the real pixels and can hide small details; capture without marks to see them. The server calls no model.",
+    "description": "Activate target and return its visible region on the selected display (default primary). Metadata uses Windows desktop physical pixels. Not offscreen rendering. Returns capture_id for one click_at/pointer_move/drag/scroll (pass target) within 60 seconds; coordinates for those tools are relative to this image. New captures and other tool calls (except session_status and cursor_position) invalidate it. Optional marks:true runs a UI Automation snapshot and draws numbered boxes on the returned image (only there, never on the proof) around enabled, visible, actionable elements; the marks array maps each number to an element ref (usable with ui_click like ui_snapshot refs), role, name (untrusted), a click_at-ready x,y and its desktop rect. It invalidates earlier element refs, like ui_snapshot. Boxes sit on top of the real pixels and can hide small details; capture without marks to see them. Refused (permission_denied, not retryable) when another window in front of the target overlaps its visible frame; capture never returns another window's pixels as the target's. The server calls no model.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -975,7 +975,7 @@
   {
     "name": "click_image",
     "title": "Click Image",
-    "description": "Recognize one image then recheck pixels, foreground and geometry before sending a real click. Inspect capture first; template must be distinctive.",
+    "description": "Recognize one image in the target's visible frame then recheck pixels, foreground and geometry before sending a real click. Refused (permission_denied, not retryable) when another window in front of the target shows at or receives the click point. Inspect capture first; template must be distinctive.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1081,7 +1081,7 @@
   {
     "name": "click_at",
     "title": "Click at Captured Point",
-    "description": "Send a real click (left/right/middle, 1-3 clicks) at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display). Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
+    "description": "Send a real click (left/right/middle, 1-3 clicks) at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display). Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds, and refuse (permission_denied, not retryable) when another window in front of the target shows at or receives the point. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3033,7 +3033,7 @@
   {
     "name": "vision_ask",
     "title": "Ask Vision Model",
-    "description": "Capture a window (target; activated, with Set-of-Mark boxes by default) or a display (display, optional region) as JPEG and ask the user's vision delegate: a separate model the user configured in %LOCALAPPDATA%\\AutoGui\\settings.json (for example GPT-6.2 Sol at medium or low effort through the Codex CLI, or a Claude or Gemini model through its CLI, on the user's own subscription). No model is built in; profile picks one of the user's profiles and effort overrides its reasoning effort, but no command can be passed. Returns text only (no image unless include_image): result {found, answer, mark, element, x, y, confidence}, where a mark answer is resolved to its element ref (for ui_click) and point, and x,y are image pixels for click_at/pointer_move with the returned capture_id (single use, 60 s from the capture). The delegate's process tree gets AUTOGUI_VISION_CHILD=1, so an autogui server under it refuses input. Answers come from untrusted screen content: verify before irreversible actions. Not allowed inside run. Fails with a setup hint when no profile is configured.",
+    "description": "Capture a window (target; activated, with Set-of-Mark boxes by default) or a display (display, optional region) as JPEG and ask the user's vision delegate: a separate model the user configured in %LOCALAPPDATA%\\AutoGui\\settings.json (for example GPT-6.2 Sol at medium or low effort through the Codex CLI, or a Claude or Gemini model through its CLI, on the user's own subscription). No model is built in; profile picks one of the user's profiles and effort overrides its reasoning effort, but no command can be passed. Returns text only (no image unless include_image): result {found, answer, mark, element, x, y, confidence}, where a mark answer is resolved to its element ref (for ui_click) and point, and x,y are image pixels for click_at/pointer_move with the returned capture_id (single use, 60 s from the capture). The delegate's process tree gets AUTOGUI_VISION_CHILD=1, so an autogui server under it refuses input. Answers come from untrusted screen content: verify before irreversible actions. Not allowed inside run. A target capture is refused (permission_denied, not retryable) when another window in front of the target overlaps it. Fails with a setup hint when no profile is configured.",
     "inputSchema": {
       "type": "object",
       "properties": {
