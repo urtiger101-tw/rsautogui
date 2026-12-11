@@ -462,17 +462,47 @@ pub(crate) fn choice_prompt(hint: &str, candidates: &[String]) -> String {
     prompt
 }
 
-/// The last top-level JSON object in `text` (models sometimes wrap it in
-/// prose or ```json fences). Only brace-balanced spans that start outside
-/// any other span count: an object nested in a malformed outer object is
-/// never taken as the answer, and an unclosed `{` ends the search.
+/// Keys that make a JSON object a delegate answer: `found`/`answer`/`mark`
+/// for an image question ([`image_prompt`]), `choice` for a window choice
+/// ([`choice_prompt`]). `ask` serves both, so it accepts any of them.
+pub(crate) const ANSWER_KEYS: &[&str] = &["found", "answer", "mark", "choice"];
+
+/// Most rescans after an unclosed `{`, so hostile output stays linear-ish.
+const MAX_RESCANS: usize = 16;
+
+/// The last top-level JSON object in `text` that has one of [`ANSWER_KEYS`]
+/// (models sometimes wrap it in prose or ```json fences). Only
+/// brace-balanced spans that start outside any other span count, and an
+/// object without an answer key is ignored, so a point nested in a
+/// malformed or truncated answer (`"nearest": {"x":…,"y":…}`) is never
+/// taken as the answer. An unclosed `{` (a stray brace in prose) is skipped
+/// and the scan restarts right after it.
 pub(crate) fn last_json_object(text: &str) -> Option<Map<String, Value>> {
     let mut last = None;
+    let mut from = 0;
+    for _ in 0..=MAX_RESCANS {
+        match scan_objects(text, from, ANSWER_KEYS, &mut last) {
+            Some(unclosed) => from = unclosed + 1,
+            None => break,
+        }
+    }
+    last
+}
+
+/// One pass of [`last_json_object`] from byte `from`: stores the last
+/// accepted object in `last` and returns where an unclosed span started.
+fn scan_objects(
+    text: &str,
+    from: usize,
+    keys: &[&str],
+    last: &mut Option<Map<String, Value>>,
+) -> Option<usize> {
     let mut depth = 0usize;
-    let mut start = 0;
+    let mut start = from;
     let mut in_string = false;
     let mut escaped = false;
-    for (i, c) in text.char_indices() {
+    for (offset, c) in text[from..].char_indices() {
+        let i = from + offset;
         if depth == 0 {
             if c == '{' {
                 depth = 1;
@@ -494,17 +524,19 @@ pub(crate) fn last_json_object(text: &str) -> Option<Map<String, Value>> {
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
-                if depth == 0 {
-                    // A balanced span that is not valid JSON is skipped whole.
-                    if let Ok(map) = serde_json::from_str(&text[start..=i]) {
-                        last = Some(map);
-                    }
+                // A balanced span that is not valid JSON, or not an
+                // answer, is skipped whole.
+                if depth == 0
+                    && let Ok(map) = serde_json::from_str::<Map<String, Value>>(&text[start..=i])
+                    && keys.iter().any(|k| map.contains_key(*k))
+                {
+                    *last = Some(map);
                 }
             }
             _ => {}
         }
     }
-    last
+    (depth > 0).then_some(start)
 }
 
 /// What the delegate said.
@@ -592,15 +624,11 @@ impl Drop for WorkDir {
 
 /// Ends the child and everything in its job, and waits until they are gone
 /// so the work dir (their current directory) can be removed.
-fn stop(child: &mut std::process::Child, job: Option<job::Job>) {
-    if let Some(job) = &job {
-        job.terminate();
-    }
+fn stop(child: &mut std::process::Child, job: &job::Job) {
+    job.terminate();
     let _ = child.kill();
     let _ = child.wait();
-    if let Some(job) = &job {
-        job.wait_empty(Duration::from_secs(5));
-    }
+    job.wait_empty(Duration::from_secs(5));
 }
 
 /// A delegate that could not be started: a setup problem (never a bad tool
@@ -693,8 +721,9 @@ pub(crate) fn ask(
     let program = find_program(&args[0])?;
     let (args, stdin) = command_line(&resolved.profile, &vars, is_batch(&program))?;
     check()?;
-    // Named before the spawn, so the child is marked as soon as possible.
-    let job = job::Job::new();
+    // Named before the spawn, so the child is marked as soon as possible;
+    // without a job the delegate does not run at all.
+    let job = job::Job::new()?;
     let started = Instant::now();
     let mut command = Command::new(&program);
     command
@@ -713,8 +742,14 @@ pub(crate) fn ask(
     let mut child = command
         .spawn()
         .map_err(|e| spawn_error(&resolved.name, &program, &e))?;
-    // Without a job (Windows refused one) only the child is killed on timeout.
-    let job = job.filter(|job| job.assign(&child));
+    if !job.assign(&child) {
+        let error = std::io::Error::last_os_error();
+        stop(&mut child, &job);
+        return Err(Error::Io(std::io::Error::other(format!(
+            "vision delegate stopped: Windows refused to put {} in its job ({error}), so its process tree could not be marked",
+            program.display()
+        ))));
+    }
     if stdin && let Some(mut pipe) = child.stdin.take() {
         // A large prompt must not block: write it on its own thread.
         let text = prompt.into_bytes();
@@ -742,19 +777,19 @@ pub(crate) fn ask(
     );
     let status = loop {
         if let Err(e) = check() {
-            stop(&mut child, job);
+            stop(&mut child, &job);
             return Err(e);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                stop(&mut child, job);
+                stop(&mut child, &job);
                 return Err(Error::Io(e));
             }
         }
         if started.elapsed() >= resolved.timeout {
-            stop(&mut child, job);
+            stop(&mut child, &job);
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
@@ -766,7 +801,7 @@ pub(crate) fn ask(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    stop(&mut child, job); // also ends helpers the CLI left behind
+    stop(&mut child, &job); // also ends helpers the CLI left behind
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     if !status.success() {
@@ -808,6 +843,93 @@ pub(crate) fn describe(resolved: &Resolved) -> Value {
         "program":resolved.profile.command.first()})
 }
 
+/// Codex features the codex preset turns off (`--disable <feature>`; checked
+/// with `codex features list`, codex 0.174): plugin and remote-plugin MCP
+/// servers, apps (connectors), computer use and the three browser tools.
+pub(crate) const CODEX_DISABLED: &[&str] = &[
+    "plugins",
+    "remote_plugin",
+    "apps",
+    "computer_use",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+];
+
+/// Claude Code switches of the claude preset: safe mode (no installed
+/// plugins, hooks, skills or CLAUDE.md), no MCP servers, no Claude in
+/// Chrome, only the Read tool, no skills or slash commands.
+pub(crate) const CLAUDE_SAFETY: &[&str] = &[
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--no-chrome",
+    "--tools",
+    "Read",
+    "--disable-slash-commands",
+];
+
+/// The program's base name (no folder, no extension), lower case.
+fn program_stem(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// A warning when `profile` looks like a codex or claude preset saved by an
+/// older version, without the switches that keep plugins, MCP servers and
+/// computer use out of the delegate, with the command that rewrites it
+/// (same name, model, effort and timeout). The settings file is never
+/// changed automatically.
+pub(crate) fn outdated_preset(name: &str, profile: &Profile) -> Option<String> {
+    let command = &profile.command;
+    let has = |flag: &str| command.iter().any(|a| a == flag);
+    let (kind, missing): (&str, Vec<String>) = match program_stem(command.first()?).as_str() {
+        "codex" if has("exec") => (
+            "codex",
+            CODEX_DISABLED
+                .iter()
+                .filter(|f| {
+                    !command
+                        .windows(2)
+                        .any(|w| w[0] == "--disable" && w[1] == **f)
+                })
+                .map(|f| format!("--disable {f}"))
+                .collect(),
+        ),
+        "claude" if has("-p") || has("--print") => (
+            "claude",
+            CLAUDE_SAFETY
+                .iter()
+                .filter(|f| f.starts_with("--") && **f != "--tools")
+                .filter(|f| !has(f))
+                .map(|f| (*f).to_owned())
+                .chain(
+                    (!command.windows(2).any(|w| w == ["--tools", "Read"]))
+                        .then(|| "--tools Read".to_owned()),
+                )
+                .collect(),
+        ),
+        _ => return None,
+    };
+    if missing.is_empty() {
+        return None;
+    }
+    let mut upgrade = format!("autogui-control vision preset {kind} --name {name}");
+    for (flag, value) in [("--model", &profile.model), ("--effort", &profile.effort)] {
+        if let Some(value) = value {
+            upgrade.push_str(&format!(" {flag} {value}"));
+        }
+    }
+    if let Some(timeout) = profile.timeout {
+        upgrade.push_str(&format!(" --timeout {timeout}"));
+    }
+    Some(format!(
+        "vision profile '{name}' looks like a {kind} preset from an older version and lacks {}, so the delegate may load plugins, MCP servers or computer use; run `{upgrade}` to update it",
+        missing.join(", ")
+    ))
+}
+
 /// Built-in starting points for `autogui-control vision preset`. The model
 /// and effort are whatever the user passes; without a model the CLI keeps
 /// its own default for the user's plan.
@@ -817,8 +939,9 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
         // ChatGPT plans through the Codex CLI. --ignore-user-config keeps the
         // user's MCP servers and sandbox settings out; read-only sandbox.
         // Plugins (installed and remote) still start their own MCP servers
-        // without that config, and apps, computer use and browser use are
-        // tools a look-only delegate must not have: all are turned off.
+        // without that config, and apps, computer use and the browsers are
+        // tools a look-only delegate must not have: all are turned off
+        // ([`CODEX_DISABLED`]).
         "codex" => Profile {
             command: s(&[
                 "codex",
@@ -828,23 +951,18 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
-                "--disable",
-                "plugins",
-                "--disable",
-                "remote_plugin",
-                "--disable",
-                "apps",
-                "--disable",
-                "computer_use",
-                "--disable",
-                "browser_use",
+            ])
+            .into_iter()
+            .chain(CODEX_DISABLED.iter().flat_map(|f| s(&["--disable", f])))
+            .chain(s(&[
                 "{model_args}",
                 "{effort_args}",
                 "{image_args}",
                 "-o",
                 "{output}",
                 "-",
-            ]),
+            ]))
+            .collect(),
             model_args: s(&["-m", "{model}"]),
             effort_args: s(&["-c", "model_reasoning_effort={effort}"]),
             image_args: s(&["-i", "{image}"]),
@@ -855,23 +973,17 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
         // hooks, skills or CLAUDE.md), no MCP servers, no Claude in Chrome,
         // only the Read tool (to open the screenshot), no saved session.
         "claude" => Profile {
-            command: s(&[
-                "claude",
-                "-p",
-                "{model_args}",
-                "{effort_args}",
-                "--safe-mode",
-                "--strict-mcp-config",
-                "--no-chrome",
-                "--tools",
-                "Read",
-                "--allowedTools",
-                "Read",
-                "--disable-slash-commands",
-                "--no-session-persistence",
-                "--output-format",
-                "text",
-            ]),
+            command: s(&["claude", "-p", "{model_args}", "{effort_args}"])
+                .into_iter()
+                .chain(s(CLAUDE_SAFETY))
+                .chain(s(&[
+                    "--allowedTools",
+                    "Read",
+                    "--no-session-persistence",
+                    "--output-format",
+                    "text",
+                ]))
+                .collect(),
             model_args: s(&["--model", "{model}"]),
             effort_args: s(&["--effort", "{effort}"]),
             description: Some("Claude Code CLI (Claude plan)".into()),
@@ -935,10 +1047,12 @@ mod job {
     //! Limits: the check needs the `Local\` (per-session) namespace, so a
     //! process inside an AppContainer cannot see the names; a process started
     //! outside the tree on the delegate's behalf (a service, a COM server, an
-    //! already-running daemon) is not in the job; and if another program
-    //! holds every slot name, the job is unnamed and only the environment
-    //! variable marks the tree. The child is assigned right after it starts,
-    //! before it can have read its configuration or started a server.
+    //! already-running daemon) is not in the job. When every slot name is
+    //! taken, or Windows refuses the job, the delegate is not started at all
+    //! (fail closed). The child is assigned right after it starts, before it
+    //! can have read its configuration or started a server; if Windows
+    //! refuses that, the child is killed.
+    use autogui::{Error, Result};
     use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
@@ -958,11 +1072,18 @@ mod job {
     /// `JOB_OBJECT_QUERY` (winnt.h; windows-sys keeps it in SystemServices).
     const JOB_OBJECT_QUERY: u32 = 0x0004;
 
-    fn slot_name(slot: u32) -> Vec<u16> {
-        format!("Local\\AutoGui.VisionDelegate.{slot}")
+    /// Slot names are `PREFIX` plus the slot number.
+    const PREFIX: &str = "Local\\AutoGui.VisionDelegate.";
+
+    fn slot_name(prefix: &str, slot: u32) -> Vec<u16> {
+        format!("{prefix}{slot}")
             .encode_utf16()
             .chain(Some(0))
             .collect()
+    }
+
+    fn refused(message: String) -> Error {
+        Error::Io(std::io::Error::other(message))
     }
 
     pub(super) struct Job {
@@ -970,19 +1091,19 @@ mod job {
     }
 
     impl Job {
-        /// A new kill-on-close job, named after the first free slot (unnamed
-        /// when none is free); `None` when Windows refuses a job.
-        pub(super) fn new() -> Option<Self> {
-            let job = match Self::named() {
-                Some((job, _slot)) => job,
-                None => {
-                    // SAFETY: no security attributes, no name; null on failure.
-                    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-                    if handle.is_null() {
-                        return None;
-                    }
-                    Self { handle }
-                }
+        /// A new kill-on-close job named after the first free slot. Without
+        /// a free name the tree could not be marked, so this fails instead
+        /// of falling back to an unnamed job.
+        pub(super) fn new() -> Result<Self> {
+            Self::create(PREFIX, SLOTS)
+        }
+
+        pub(super) fn create(prefix: &str, slots: u32) -> Result<Self> {
+            let Some((job, _slot)) = Self::named(prefix, slots) else {
+                return Err(refused(format!(
+                    "vision delegate not started: all {slots} job names {prefix}0..{} are in use (other vision calls, or another program holding them), so its process tree could not be marked; retry when other vision calls have finished",
+                    slots - 1
+                )));
             };
             // SAFETY: zeroed is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
@@ -996,15 +1117,21 @@ mod job {
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             };
-            (ok != 0).then_some(job)
+            if ok == 0 {
+                return Err(refused(format!(
+                    "vision delegate not started: Windows refused the job limits ({})",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(job)
         }
 
         /// A job this call created under a free slot name, and its slot. A
         /// name that already exists belongs to another delegate (or another
         /// program) and is never reused.
-        pub(super) fn named() -> Option<(Self, u32)> {
-            (0..SLOTS).find_map(|slot| {
-                let name = slot_name(slot);
+        pub(super) fn named(prefix: &str, slots: u32) -> Option<(Self, u32)> {
+            (0..slots).find_map(|slot| {
+                let name = slot_name(prefix, slot);
                 // SAFETY: clears the thread's last-error value; no pointers.
                 unsafe { SetLastError(0) };
                 // SAFETY: `name` is a live NUL-terminated UTF-16 string; no
@@ -1081,7 +1208,7 @@ mod job {
             return false;
         }
         (0..SLOTS).any(|slot| {
-            let name = slot_name(slot);
+            let name = slot_name(PREFIX, slot);
             // SAFETY: `name` is a live NUL-terminated UTF-16 string; returns
             // null when no such job exists or access is denied.
             let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
@@ -1101,13 +1228,14 @@ mod job {
 
 #[cfg(not(windows))]
 mod job {
+    /// No job objects: the environment variable alone marks the tree.
     pub(super) struct Job;
     impl Job {
-        pub(super) fn new() -> Option<Self> {
-            None
+        pub(super) fn new() -> autogui::Result<Self> {
+            Ok(Self)
         }
         pub(super) fn assign(&self, _: &std::process::Child) -> bool {
-            false
+            true
         }
         pub(super) fn terminate(&self) {}
         pub(super) fn wait_empty(&self, _: std::time::Duration) {}
@@ -1282,8 +1410,8 @@ mod tests {
         assert_eq!(map["mark"], 3);
         assert!(map.contains_key("pos"), "outer object, not the nested one");
         assert!(last_json_object("no json here").is_none());
-        let two = r#"{"a":1} then {"b":2}"#;
-        assert_eq!(last_json_object(two).expect("last")["b"], 2);
+        let two = r#"{"answer":1} then {"answer":2}"#;
+        assert_eq!(last_json_object(two).expect("last")["answer"], 2);
         assert!(last_json_object("{broken").is_none());
     }
 
@@ -1506,6 +1634,78 @@ mod tests {
         assert!(last_json_object(cut).is_none());
     }
 
+    /// review M1: an unescaped quote closes the outer object early, which
+    /// leaves the inner point at the top level; it has no answer key.
+    #[test]
+    fn inner_point_without_answer_keys_is_never_the_answer() {
+        let text = r#"{"found":false,"answer":"label "}" seen","nearest":{"x":40,"y":12}}"#;
+        let got = last_json_object(text).expect("the outer answer part");
+        assert!(!got.contains_key("x"), "{got:?}");
+        assert_eq!(got["found"], false);
+        assert!(last_json_object(r#"Here: {"x": 40, "y": 12}"#).is_none());
+        let choice = r#"{"choice": 2, "reason": "Gmail"}"#;
+        assert_eq!(last_json_object(choice).expect("choice")["choice"], 2);
+    }
+
+    /// review L1: a stray `{` in prose before the answer is skipped.
+    #[test]
+    fn stray_brace_in_prose_before_the_answer() {
+        let text =
+            "The icon looks like { a brace.\n{\"found\":true,\"answer\":\"Save\",\"mark\":3}";
+        let got = last_json_object(text).expect("answer after a stray brace");
+        assert_eq!(got["mark"], 3);
+        let many = format!("{}{{\"answer\":\"ok\"}}", "{ ".repeat(5));
+        assert_eq!(last_json_object(&many).expect("rescans")["answer"], "ok");
+        // Bounded work on hostile output.
+        let hostile = "{".repeat(64 * 1024);
+        assert!(last_json_object(&hostile).is_none());
+    }
+
+    /// review M2: profiles saved by 0.6.x keep their old commands.
+    #[test]
+    fn outdated_presets_name_the_upgrade_command() {
+        let mut old = preset("codex", Some("gpt-x"), Some("low")).expect("codex");
+        old.command
+            .retain(|a| a != "--disable" && !CODEX_DISABLED.contains(&a.as_str()));
+        old.timeout = Some(90.0);
+        let w = outdated_preset("sol-low", &old).expect("warns");
+        assert!(
+            w.contains("--disable plugins") && w.contains("--disable in_app_browser"),
+            "{w}"
+        );
+        assert!(
+            w.contains("autogui-control vision preset codex --name sol-low --model gpt-x --effort low --timeout 90"),
+            "{w}"
+        );
+        let mut claude = preset("claude", None, None).expect("claude");
+        claude
+            .command
+            .retain(|a| a != "--safe-mode" && a != "--no-chrome");
+        let w = outdated_preset("haiku", &claude).expect("warns");
+        assert!(
+            w.contains("--safe-mode") && w.contains("--no-chrome") && !w.contains("--model"),
+            "{w}"
+        );
+        assert!(w.contains("vision preset claude --name haiku`"), "{w}");
+        for kind in ["codex", "claude", "agy"] {
+            let fresh = preset(kind, Some("m"), None).expect("preset");
+            assert!(outdated_preset("p", &fresh).is_none(), "{kind}");
+        }
+        let custom = Profile {
+            command: vec!["C:\\tools\\my-model.exe".into()],
+            ..Profile::default()
+        };
+        assert!(outdated_preset("x", &custom).is_none());
+        let shim = Profile {
+            command: vec!["C:\\npm\\codex.cmd".into(), "exec".into(), "-".into()],
+            ..Profile::default()
+        };
+        assert!(
+            outdated_preset("x", &shim).is_some(),
+            "path and extension ignored"
+        );
+    }
+
     /// review-a L4: after a timeout or cancellation the per-call folder,
     /// screenshot included, is gone when `ask` returns.
     #[cfg(windows)]
@@ -1584,7 +1784,9 @@ mod tests {
     /// own it only reports (this test process is never in a delegate job).
     #[test]
     fn delegate_job_probe() {
+        // "answer" makes it a delegate answer for `last_json_object`.
         let report = json!({
+            "answer": "probe",
             "env": std::env::var_os(CHILD_ENV).is_some(),
             "inside_delegate": inside_delegate(),
         });
@@ -1623,13 +1825,41 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn concurrent_jobs_take_separate_slots() {
-        let (a, sa) = job::Job::named().expect("named");
-        let (_b, sb) = job::Job::named().expect("named");
+        // A private prefix, so real delegates in this session are unaffected.
+        let prefix = format!(
+            "Local\\AutoGui.VisionDelegate.test-{}-slots.",
+            std::process::id()
+        );
+        let (a, sa) = job::Job::named(&prefix, 4).expect("named");
+        let (_b, sb) = job::Job::named(&prefix, 4).expect("named");
         assert_ne!(sa, sb, "a live slot name is never reused");
         drop(a);
         // A freed name can be taken again; a held one cannot.
-        let (_c, sc) = job::Job::named().expect("named");
+        let (_c, sc) = job::Job::named(&prefix, 4).expect("named");
         assert_ne!(sc, sb);
+    }
+
+    /// review L2: with every slot name taken the delegate does not run
+    /// (no unnamed, unmarked job).
+    #[cfg(windows)]
+    #[test]
+    fn delegate_fails_closed_when_every_job_name_is_taken() {
+        let prefix = format!(
+            "Local\\AutoGui.VisionDelegate.test-{}-full.",
+            std::process::id()
+        );
+        let held: Vec<_> = (0..3)
+            .map(|_| job::Job::named(&prefix, 3).expect("free slot"))
+            .collect();
+        assert_eq!(held.len(), 3);
+        let err = job::Job::create(&prefix, 3).err().expect("fails closed");
+        let text = err.to_string();
+        assert!(
+            text.contains("not started") && text.contains("in use"),
+            "{text}"
+        );
+        drop(held);
+        assert!(job::Job::create(&prefix, 3).is_ok(), "names free again");
     }
 
     #[test]
@@ -1729,6 +1959,8 @@ mod tests {
             "apps",
             "computer_use",
             "browser_use",
+            "browser_use_external",
+            "in_app_browser",
         ] {
             assert!(
                 codex

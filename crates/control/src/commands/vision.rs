@@ -188,7 +188,7 @@ fn profiles_json(config: &VisionConfig) -> Value {
         "profiles": profiles,
         "env_overrides": overrides,
         "settings_path": user_config::settings_path(),
-        "warnings": vision::key_warnings(config),
+        "warnings": warnings(config),
     })
 }
 
@@ -206,8 +206,21 @@ fn report(config: &VisionConfig, message: &str, json_output: bool) {
     }
 }
 
+/// Misspelt keys, then profiles saved by an older preset (with the command
+/// that upgrades each one; the file is never rewritten automatically).
+fn warnings(config: &VisionConfig) -> Vec<String> {
+    let mut all = vision::key_warnings(config);
+    all.extend(
+        config
+            .profiles
+            .iter()
+            .filter_map(|(name, profile)| vision::outdated_preset(name, profile)),
+    );
+    all
+}
+
 fn print_profiles(config: &VisionConfig) {
-    for warning in vision::key_warnings(config) {
+    for warning in warnings(config) {
         eprintln!("{}: {warning}", tr!("warning", "警告"));
     }
     if config.profiles.is_empty() {
@@ -298,8 +311,10 @@ fn test(args: &[String], json_output: bool) -> Result<()> {
         image.as_ref().map(|(b, e, _)| (b.as_slice(), e.as_str())),
         &|| Ok(()),
     )?;
+    let outdated = vision::outdated_preset(&resolved.name, &resolved.profile);
     let out = json!({
         "action": "vision-test",
+        "warning": outdated,
         "model": vision::describe(&resolved),
         "elapsed_ms": reply.elapsed.as_millis() as u64,
         "json": reply.json,
@@ -308,6 +323,9 @@ fn test(args: &[String], json_output: bool) -> Result<()> {
     if json_output {
         println!("{out}");
     } else {
+        if let Some(warning) = &outdated {
+            eprintln!("{}: {warning}", tr!("warning", "警告"));
+        }
         println!(
             "{} {} ({} ms)",
             tr!("Profile", "設定檔"),
@@ -355,6 +373,32 @@ mod tests {
         assert!(
             options(&strings(&["--colour", "x"]), &["model"]).is_err(),
             "unknown key"
+        );
+    }
+
+    /// review M2: `vision list` names outdated presets and their upgrade.
+    #[test]
+    fn list_warns_about_outdated_presets_and_typos() {
+        let mut config = VisionConfig::default();
+        let mut old = vision::preset("codex", Some("m1"), None).expect("codex");
+        old.command.retain(|a| a != "--disable" && a != "apps");
+        config.profiles.insert("old".into(), old);
+        config.profiles.insert(
+            "new".into(),
+            vision::preset("claude", None, None).expect("claude"),
+        );
+        config.extra.insert("defualt".into(), json!("old"));
+        let all = warnings(&config);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().any(|w| w.contains("\"defualt\"")));
+        assert!(
+            all.iter()
+                .any(|w| w.contains("vision preset codex --name old --model m1`")),
+            "{all:?}"
+        );
+        assert_eq!(
+            profiles_json(&config)["warnings"].as_array().map(Vec::len),
+            Some(2)
         );
     }
 

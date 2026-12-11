@@ -118,6 +118,10 @@ pub(super) fn call(
     });
     let age = session.capture.as_ref().map(|proof| proof.taken.elapsed());
     add_proof(&mut out, meta["capture_id"].clone(), age);
+    add_warning(
+        &mut out,
+        vision::outdated_preset(&resolved.name, &resolved.profile),
+    );
     let mut content = vec![json!({"type":"text","text":out.to_string()})];
     if a.include_image.unwrap_or(false) {
         content.push(image_block);
@@ -140,12 +144,24 @@ fn add_proof(out: &mut Value, capture_id: Value, age: Option<Duration>) {
         _ => {
             out["capture_expired"] = json!(true);
             out["expires_in_seconds"] = json!(0);
-            out["warning"] = json!(format!(
-                "the capture proof expired ({} s from the capture) before the vision model answered, so no capture_id is returned; call capture again (or vision_ask with a lower effort) before click_at",
-                PROOF_LIFETIME.as_secs()
-            ));
+            add_warning(
+                out,
+                Some(format!(
+                    "the capture proof expired ({} s from the capture) before the vision model answered, so no capture_id is returned; call capture again (or vision_ask with a lower effort) before click_at",
+                    PROOF_LIFETIME.as_secs()
+                )),
+            );
         }
     }
+}
+
+/// Appends `warning` to the result's top-level `warning` text.
+fn add_warning(out: &mut Value, warning: Option<String>) {
+    let Some(warning) = warning else { return };
+    out["warning"] = match out["warning"].as_str() {
+        Some(earlier) => json!(format!("{earlier}; {warning}")),
+        None => json!(warning),
+    };
 }
 
 fn strip_nulls(mut value: Value) -> Value {
@@ -269,5 +285,25 @@ mod tests {
                     .contains("capture again")
             );
         }
+    }
+
+    /// review M2: an outdated preset is named in the result's warning,
+    /// next to an expired-proof warning when both apply.
+    #[test]
+    fn outdated_presets_are_warned_about_in_the_result() {
+        let mut old = vision::preset("codex", None, None).expect("codex");
+        old.command.retain(|a| a != "--disable" && a != "plugins");
+        let mut out = json!({});
+        add_proof(&mut out, json!("c1"), Some(Duration::from_secs(70)));
+        add_warning(&mut out, vision::outdated_preset("sol", &old));
+        let warning = out["warning"].as_str().expect("warning");
+        assert!(warning.contains("capture again"), "{warning}");
+        assert!(
+            warning.contains("vision preset codex --name sol"),
+            "{warning}"
+        );
+        let mut fresh = json!({});
+        add_warning(&mut fresh, None);
+        assert!(fresh.get("warning").is_none());
     }
 }
