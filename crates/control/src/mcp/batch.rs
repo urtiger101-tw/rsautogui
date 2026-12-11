@@ -66,6 +66,14 @@ fn parse(args: Value) -> Result<Batch> {
             Some(v @ Value::Object(_)) => v,
             Some(_) => return Err(Error::InvalidArgument("step arguments must be an object")),
         };
+        // Asking the vision delegate is as unpredictable as vision_ask.
+        if step.tool == "window_find"
+            && arguments.get("ask_model").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(Error::InvalidArgument(
+                "run cannot contain window_find with ask_model:true; call it on its own",
+            ));
+        }
         steps.push((step.tool, arguments));
     }
     Ok(Batch {
@@ -269,6 +277,16 @@ mod tests {
         assert!(parse(json!({"steps":[{"tool":"capture","arguments":3}]})).is_err());
         assert!(parse(json!({"steps":[{"tool":"capture"}],"image":"all"})).is_err());
         assert!(parse(json!({"steps":[{"tool":"capture"}],"settle_ms":5000})).is_err());
+    }
+
+    /// review-a L7: the delegate is not a predictable step, in either tool.
+    #[test]
+    fn rejects_vision_ask_and_window_find_with_ask_model() {
+        assert!(parse(steps(&["vision_ask"])).is_err());
+        let find = |args: Value| parse(json!({"steps":[{"tool":"window_find","arguments":args}]}));
+        assert!(find(json!({"app":"chrome","ask_model":true})).is_err());
+        assert!(find(json!({"app":"chrome","ask_model":false})).is_ok());
+        assert!(find(json!({"app":"chrome"})).is_ok());
     }
 
     #[test]

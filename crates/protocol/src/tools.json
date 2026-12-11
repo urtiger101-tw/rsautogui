@@ -2860,7 +2860,7 @@
   {
     "name": "window_find",
     "title": "Find and Switch Window",
-    "description": "Find the right window of an app and switch to it, choosing automatically when several windows match (two Chrome windows, Blender's main window and its Preferences, ...). app is a friendly name or executable (chrome, edge, firefox, browser, blender, vscode, notepad, explorer, terminal, word, excel, unity, godot, ... or any exe base name; when no process matches it is tried as a title substring). hint describes the wanted window (page title, file name, document); it is matched against titles and, for browsers whose titles miss it, against tab names read through UI Automation, and a matching background tab is selected. Candidates are scored (hint, foreground, most recently used, main window over popups/tool/cloaked/tiny windows); reasons and the runner-up list are returned. When the best two scores are close, ambiguous is true and the most recently used one wins, unless ask_model:true lets the user's configured vision delegate pick from the text list (no screenshot is sent). Activates the choice by default, retrying for up to 3 s while a just-started app refuses the foreground; wait polls for a window that is not open yet; for apps with a known startup screen (Blender's splash) that started under 2 minutes ago, it sends the closing key (Escape) once per process unless dismiss_startup is false. Refreshes targets in ranking order (target = the choice); previous targets are invalid.",
+    "description": "Find the right window of an app and switch to it, choosing automatically when several windows match (two Chrome windows, Blender's main window and its Preferences, ...). app is a friendly name or executable (chrome, edge, firefox, browser, blender, vscode, notepad, explorer, terminal, word, excel, unity, godot, ... or any exe base name; known names match by executable only; another name, when no process matches, is tried as a title substring once wait has passed). hint describes the wanted window (page title, file name, document); it is matched against titles and, when no title contains it, against browser and Windows 11 Notepad tab names read through UI Automation, and a matching background tab is selected. File extensions and title boilerplate (txt, chrome, ...) in the hint earn no partial credit. Candidates are scored (hint, foreground, most recently used, main window over popups/tool/cloaked/tiny windows; the agent's own terminal and host app rank last and get no foreground bonus); reasons and the runner-up list are returned. When another candidate with the same hint score scores within 5 points of the best, ambiguous is true and the most recently used of them (earliest in z-order) wins, unless ask_model:true lets the user's configured vision delegate pick from the text list (no screenshot is sent). Activates the choice by default, retrying for up to 3 s while a just-started app refuses the foreground, but when a hint is given and the chosen window does not match it, hint_matched is false and nothing is activated, selected or dismissed: check candidates and use window_control activate. wait polls for a window that is not open yet; for apps with a known startup screen (Blender's splash) that started under 2 minutes ago, an activation sends the closing key (Escape) once per process unless dismiss_startup is false. ask_model:true cannot be used inside run. Refreshes targets in ranking order (target = the choice); previous targets are invalid.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2882,12 +2882,12 @@
         "activate": {
           "type": "boolean",
           "default": true,
-          "description": "Bring the chosen window to the foreground (restores it when minimized)"
+          "description": "Bring the chosen window to the foreground (restores it when minimized); skipped when a hint was given and the choice does not match it"
         },
         "search_tabs": {
           "type": "boolean",
           "default": true,
-          "description": "Read browser tab names (UI Automation) when no title contains hint"
+          "description": "Read browser and Windows 11 Notepad tab names (UI Automation) when no title contains hint"
         },
         "select_tab": {
           "type": "boolean",
@@ -2897,7 +2897,7 @@
         "ask_model": {
           "type": "boolean",
           "default": false,
-          "description": "On a close call, let the user's vision delegate choose from titles and tab names"
+          "description": "On a close call, let the user's vision delegate choose from titles and tab names; not allowed inside run"
         },
         "profile": {
           "type": "string",
@@ -3020,24 +3020,32 @@
         },
         "ambiguous": {
           "type": "boolean",
-          "description": "True when the runner-up scored within 5 points."
+          "description": "True when another candidate with the same hint score scored within 5 points of the best score; the most recently used of them (earliest in z-order) was chosen unless the model decided."
         },
         "decided_by": {
           "type": "string",
-          "description": "score, z-order (most recently used) or model."
+          "description": "score (a clear winner), z-order (most recently used) when ambiguous, or model."
         },
         "model": {
           "description": "Delegate choice, reason or error when ask_model was used; null otherwise."
+        },
+        "hint_matched": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the chosen window's title or a tab matches hint; null without hint. When false, nothing was activated."
         },
         "tab": {
           "type": [
             "object",
             "null"
           ],
-          "description": "The matching tab {name, selected} when the hint matched a tab."
+          "description": "The matching tab {name, selected} when the hint matched a tab; name has Chrome's hover-card suffix (\" - Memory usage - 16.7 MB\") removed."
         },
         "activated": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Whether the chosen window was brought to the foreground."
         },
         "candidates": {
           "type": "array",
@@ -3286,7 +3294,7 @@
   {
     "name": "run",
     "title": "Run Steps",
-    "description": "Run 1 to 8 tool calls in order in one request, each through the normal tool path (capture proofs, corner fail-safe, emergency stop and cancellation all still apply), waiting settle_ms between steps. Stops at the first failed step. The batch itself succeeds even when a step failed: read completed, stopped_at and the per-step error. Use \"$last\" as a step's capture_id to refer to the newest capture taken inside this batch. run, app_launch and screensaver cannot be used as steps. Intermediate images are dropped; with image=last the final step's image is returned. Prefer short batches that end in a capture so the result can be verified.",
+    "description": "Run 1 to 8 tool calls in order in one request, each through the normal tool path (capture proofs, corner fail-safe, emergency stop and cancellation all still apply), waiting settle_ms between steps. Stops at the first failed step. The batch itself succeeds even when a step failed: read completed, stopped_at and the per-step error. Use \"$last\" as a step's capture_id to refer to the newest capture taken inside this batch. run, app_launch, screensaver, vision_ask and window_find with ask_model:true cannot be used as steps. Intermediate images are dropped; with image=last the final step's image is returned. Prefer short batches that end in a capture so the result can be verified.",
     "inputSchema": {
       "type": "object",
       "properties": {
