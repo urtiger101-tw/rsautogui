@@ -473,30 +473,51 @@ const MAX_RESCANS: usize = 16;
 /// The last top-level JSON object in `text` that has one of [`ANSWER_KEYS`]
 /// (models sometimes wrap it in prose or ```json fences). Only
 /// brace-balanced spans that start outside any other span count, and an
-/// object without an answer key is ignored, so a point nested in a
-/// malformed or truncated answer (`"nearest": {"x":…,"y":…}`) is never
-/// taken as the answer. An unclosed `{` (a stray brace in prose) is skipped
-/// and the scan restarts right after it.
+/// object without an answer key is ignored, so a point nested in an
+/// answer (`"nearest": {"x":…,"y":…}`) is never taken as the answer.
+///
+/// Malformed output fails safe (no answer; the agent gets the raw text):
+/// a JSON-looking span (`{` then `"`) that is invalid or never closes, or a
+/// stray `}` after an accepted object (an unescaped quote ended an object
+/// early, so what follows are fragments of it). A `{` that never closes
+/// and does not look like JSON is a brace in prose: it is skipped and the
+/// scan restarts right after it.
 pub(crate) fn last_json_object(text: &str) -> Option<Map<String, Value>> {
     let mut last = None;
     let mut from = 0;
     for _ in 0..=MAX_RESCANS {
         match scan_objects(text, from, ANSWER_KEYS, &mut last) {
-            Some(unclosed) => from = unclosed + 1,
-            None => break,
+            Scan::Done => return last,
+            Scan::Malformed => return None,
+            Scan::Unclosed(start) => from = start + 1,
         }
     }
     last
 }
 
-/// One pass of [`last_json_object`] from byte `from`: stores the last
-/// accepted object in `last` and returns where an unclosed span started.
+/// How one pass of [`last_json_object`] ended.
+enum Scan {
+    Done,
+    /// Malformed JSON-looking output: no answer at all.
+    Malformed,
+    /// A prose `{` at this byte never closed.
+    Unclosed(usize),
+}
+
+/// Whether the span at `start` looks like a JSON object: `{`, optional
+/// white space, then `"`.
+fn json_like(text: &str, start: usize) -> bool {
+    text[start + 1..].trim_start().starts_with('"')
+}
+
+/// One pass of [`last_json_object`] from byte `from`; stores the last
+/// accepted object in `last`.
 fn scan_objects(
     text: &str,
     from: usize,
     keys: &[&str],
     last: &mut Option<Map<String, Value>>,
-) -> Option<usize> {
+) -> Scan {
     let mut depth = 0usize;
     let mut start = from;
     let mut in_string = false;
@@ -504,9 +525,13 @@ fn scan_objects(
     for (offset, c) in text[from..].char_indices() {
         let i = from + offset;
         if depth == 0 {
-            if c == '{' {
-                depth = 1;
-                start = i;
+            match c {
+                '{' => {
+                    depth = 1;
+                    start = i;
+                }
+                '}' if last.is_some() => return Scan::Malformed,
+                _ => {}
             }
             continue;
         }
@@ -524,19 +549,26 @@ fn scan_objects(
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
-                // A balanced span that is not valid JSON, or not an
-                // answer, is skipped whole.
-                if depth == 0
-                    && let Ok(map) = serde_json::from_str::<Map<String, Value>>(&text[start..=i])
-                    && keys.iter().any(|k| map.contains_key(*k))
-                {
-                    *last = Some(map);
+                if depth > 0 {
+                    continue;
+                }
+                match serde_json::from_str::<Map<String, Value>>(&text[start..=i]) {
+                    // Valid but not an answer (no answer key): skipped.
+                    Ok(map) if keys.iter().any(|k| map.contains_key(*k)) => *last = Some(map),
+                    Ok(_) => {}
+                    Err(_) if json_like(text, start) => return Scan::Malformed,
+                    // Prose in braces, such as `{not json}`: skipped whole.
+                    Err(_) => {}
                 }
             }
             _ => {}
         }
     }
-    (depth > 0).then_some(start)
+    match depth {
+        0 => Scan::Done,
+        _ if json_like(text, start) => Scan::Malformed,
+        _ => Scan::Unclosed(start),
+    }
 }
 
 /// What the delegate said.
@@ -1638,13 +1670,48 @@ mod tests {
     /// leaves the inner point at the top level; it has no answer key.
     #[test]
     fn inner_point_without_answer_keys_is_never_the_answer() {
+        // The stray `}` after the early end makes the whole reply malformed.
         let text = r#"{"found":false,"answer":"label "}" seen","nearest":{"x":40,"y":12}}"#;
-        let got = last_json_object(text).expect("the outer answer part");
-        assert!(!got.contains_key("x"), "{got:?}");
-        assert_eq!(got["found"], false);
+        assert!(
+            last_json_object(text).is_none(),
+            "{:?}",
+            last_json_object(text)
+        );
         assert!(last_json_object(r#"Here: {"x": 40, "y": 12}"#).is_none());
         let choice = r#"{"choice": 2, "reason": "Gmail"}"#;
         assert_eq!(last_json_object(choice).expect("choice")["choice"], 2);
+    }
+
+    /// re-review A: an unescaped quote ends the outer object early and a
+    /// nested `{"mark":2}` is left at the top level.
+    #[test]
+    fn early_closed_answer_never_yields_a_nested_mark() {
+        let text = r#"{"found":true,"answer":"say "}" ok","alt":{"mark":2},"mark":5}"#;
+        assert!(
+            last_json_object(text).is_none(),
+            "{:?}",
+            last_json_object(text)
+        );
+        // A stray `}` before any answer is prose.
+        let prose = r#"smile :} then {"found":true,"mark":5}"#;
+        assert_eq!(last_json_object(prose).expect("answer")["mark"], 5);
+    }
+
+    /// re-review B: a truncated answer must not yield an object nested in it.
+    #[test]
+    fn truncated_answer_never_yields_a_nested_object() {
+        let text =
+            r#"{"found":true,"answer":"Save","options":[{"mark":2,"answer":"Open"}],"mark":5"#;
+        assert!(
+            last_json_object(text).is_none(),
+            "{:?}",
+            last_json_object(text)
+        );
+        let spaced = r#"{ "found":true,"options":[{"mark":2}]"#;
+        assert!(last_json_object(spaced).is_none());
+        // An invalid JSON-looking object drops the answers around it.
+        let broken = r#"{"answer":"a"} {"found":true,"mark":5,}"#;
+        assert!(last_json_object(broken).is_none());
     }
 
     /// review L1: a stray `{` in prose before the answer is skipped.
