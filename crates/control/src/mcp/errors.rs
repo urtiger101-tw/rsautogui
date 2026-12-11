@@ -58,6 +58,8 @@ pub(crate) fn partial_input(source: Error, sent: usize, total: usize) -> Error {
     }))
 }
 
+const PARTIAL_HINT: &str = "part of the text is already in the app: do not retry blindly; capture or ui_snapshot the target to see what arrived, then type only the missing part";
+
 fn partial_of(error: &std::io::Error) -> Option<&PartialInput> {
     error.get_ref().and_then(|inner| inner.downcast_ref())
 }
@@ -94,7 +96,11 @@ pub fn report(error: &Error) -> ToolError {
                 "{} (after {} of {} characters were already sent; the failing chunk may be partly typed)",
                 inner.message, p.sent, p.total
             ))
-            .with_hint("part of the text is already in the app: do not retry blindly; capture or ui_snapshot the target to see what arrived, then type only the missing part")
+            .with_hint(if inner.hint.is_empty() {
+                PARTIAL_HINT.to_string()
+            } else {
+                format!("{}. {PARTIAL_HINT}", inner.hint)
+            })
             .with_retryable(false);
         }
         Error::WindowNotFound => (
@@ -347,6 +353,14 @@ mod tests {
         assert!(r.message.contains("32 of 100 characters"), "{}", r.message);
         assert!(r.hint.contains("do not retry blindly"), "{}", r.hint);
         assert!(!r.retryable);
+        // The inner hint survives, with the partial-input note appended.
+        let corner = report(&partial_input(Error::FailSafe(Point::new(0, 0)), 3, 9));
+        assert!(
+            corner
+                .hint
+                .starts_with("the cursor is on a primary-monitor corner")
+        );
+        assert!(corner.hint.contains("do not retry blindly"));
         // Nothing sent yet: the original error (and its retryability) stays.
         assert!(report(&partial_input(Error::Input("enigo".into()), 0, 100)).retryable);
         // The stop latch keys on the plain variant.

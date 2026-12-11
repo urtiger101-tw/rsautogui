@@ -68,6 +68,16 @@ pub(super) fn write_response(output: &Mutex<std::io::Stdout>, response: Reply) -
     output.flush()
 }
 
+/// A JSON-RPC id: string or integer.
+pub(super) fn valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+/// The id to echo in an error: the request's own when valid, else null.
+pub(super) fn reply_id(id: Option<&Value>) -> Value {
+    id.filter(|v| valid_id(v)).cloned().unwrap_or(Value::Null)
+}
+
 pub(super) fn error(id: Value, code: i32, message: &str) -> Reply {
     Reply::Value(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
 }

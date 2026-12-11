@@ -73,18 +73,26 @@ fn type_text(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>)
     let window = session.target(&a.target)?;
     check()?;
     window.activate()?;
-    let mut sent = 0;
-    type_chunks(&a.text, |chunk| {
+    type_counted(&a.text, count, |chunk| {
         check()?;
         active(&window)?;
-        session.gui()?.write(chunk, Duration::ZERO)?;
-        sent += chunk.chars().count();
-        Ok(())
-    })
-    .map_err(|e| partial_input(e, sent, count))?;
+        session.gui()?.write(chunk, Duration::ZERO)
+    })?;
     Ok(text(
         json!({"characters_sent":count,"note":"input sent; capture/inspect the app to confirm its result"}),
     ))
+}
+
+/// Sends `text` in chunks; a failure after some chunks went out is wrapped
+/// with the number of characters (Unicode scalar values) already sent.
+fn type_counted(text: &str, total: usize, mut send: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let mut sent = 0;
+    type_chunks(text, |chunk| {
+        send(chunk)?;
+        sent += chunk.chars().count();
+        Ok(())
+    })
+    .map_err(|e| partial_input(e, sent, total))
 }
 
 fn hotkey(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
@@ -111,4 +119,37 @@ fn hotkey(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) ->
         session.gui()?.hotkey(&keys)?;
     }
     Ok(text(json!({"keys_sent":a.keys,"presses":presses})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::errors::report;
+
+    #[test]
+    fn failure_after_chunks_reports_the_characters_already_sent() {
+        // 70 characters: chunks of 32, 32 and 6; CJK and astral (surrogate
+        // pair in UTF-16) characters each count once.
+        let text: String = "漢😀a".chars().cycle().take(70).collect();
+        let total = text.chars().count();
+        assert_eq!(total, 70);
+        let mut calls = 0;
+        let error = type_counted(&text, total, |_| {
+            calls += 1;
+            if calls == 3 {
+                Err(Error::Input("enigo".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        let r = report(&error);
+        assert!(r.message.contains("64 of 70 characters"), "{}", r.message);
+        assert!(!r.retryable);
+        // Failing on the first chunk keeps the plain, retryable error.
+        let error = type_counted(&text, total, |_| Err(Error::Input("enigo".into()))).unwrap_err();
+        assert!(report(&error).retryable);
+        // Success sends everything.
+        assert!(type_counted(&text, total, |_| Ok(())).is_ok());
+    }
 }

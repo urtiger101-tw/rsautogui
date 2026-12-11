@@ -13,7 +13,8 @@ use crate::tools::{NAMES, list_result_json, read_only};
 
 mod wire;
 use wire::{
-    Interrupts, Line, Reply, error, error_data, read_message, result, strip_bom, write_response,
+    Interrupts, Line, Reply, error, error_data, read_message, reply_id, result, strip_bom,
+    valid_id, write_response,
 };
 
 /// Executes one validated `tools/call` request.
@@ -109,14 +110,13 @@ impl<T: Handler> Server<T> {
     fn dispatch(&mut self, message: Value, check: &dyn Fn() -> Result<()>) -> Option<Reply> {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
-        let valid_id = |v: &Value| v.is_string() || v.is_i64() || v.is_u64();
         if !message.is_object()
             || message["jsonrpc"] != "2.0"
             || method.is_none()
             || id.as_ref().is_some_and(|v| !valid_id(v))
         {
             // Echo an id that is itself valid so the client can match the error.
-            let id = id.filter(valid_id).unwrap_or(Value::Null);
+            let id = reply_id(id.as_ref());
             return Some(error(id, -32600, "Invalid JSON-RPC request"));
         }
         let method = method?;
@@ -300,25 +300,97 @@ enum Work {
 }
 
 /// Requests accepted into the queue before further ones are answered "busy".
+/// Replies made by the reader do not count toward this limit.
 const MAX_QUEUED_REQUESTS: usize = 16;
-/// Hard bound on queued items (requests and tiny replies); the reader waits
-/// beyond it, so memory stays bounded however much a client floods.
+/// Hard bound on queued items (requests and tiny replies). Beyond it the
+/// reader keeps reading (so `notifications/cancelled` and EOF are still seen)
+/// but holds back the items that need a reply, up to [`MAX_HELD`].
 const MAX_QUEUED_ITEMS: usize = 1024;
+/// Items held back at the cap; past this the reader waits (memory bound:
+/// this many messages of at most 1 MiB).
+const MAX_HELD: usize = 16;
 
-/// Reads stdin lines into `send` until EOF or a closed queue. `queued` counts
-/// items sent and not yet taken by the writer.
+/// The reader's side of the queue: counters shared with the writer plus the
+/// items held back while the queue is at its cap (kept in order).
+struct Outbound<'a> {
+    send: &'a mpsc::Sender<Work>,
+    /// Items sent and not yet taken by the writer.
+    queued: &'a AtomicUsize,
+    /// Of those, requests (not reader-made replies).
+    requests: &'a AtomicUsize,
+    held: std::collections::VecDeque<Work>,
+}
+
+impl Outbound<'_> {
+    fn enqueue(&self, work: Work) -> bool {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if matches!(work, Work::Message(_)) {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+        }
+        self.send.send(work).is_ok()
+    }
+    /// Moves held items into the queue while there is room; false if the
+    /// writer is gone.
+    fn flush(&mut self) -> bool {
+        while self.queued.load(Ordering::SeqCst) < MAX_QUEUED_ITEMS {
+            let Some(work) = self.held.pop_front() else {
+                break;
+            };
+            if !self.enqueue(work) {
+                return false;
+            }
+        }
+        true
+    }
+    fn push(&mut self, work: Work) -> bool {
+        if !self.flush() {
+            return false;
+        }
+        if self.held.is_empty() && self.queued.load(Ordering::SeqCst) < MAX_QUEUED_ITEMS {
+            return self.enqueue(work);
+        }
+        while self.held.len() >= MAX_HELD {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if !self.flush() {
+                return false;
+            }
+        }
+        self.held.push_back(work);
+        true
+    }
+    /// Requests that would be waiting for the writer, held ones included.
+    fn waiting_requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+            + self
+                .held
+                .iter()
+                .filter(|w| matches!(w, Work::Message(_)))
+                .count()
+    }
+    fn finish(&mut self) {
+        while !self.held.is_empty() {
+            if !self.flush() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// Reads stdin lines into `send` until EOF or a closed queue. `queued` and
+/// `requests` count items sent and not yet taken by the writer.
 fn read_loop(
     mut input: impl BufRead,
     state: &Interrupts,
     send: &mpsc::Sender<Work>,
     queued: &AtomicUsize,
+    requests: &AtomicUsize,
 ) {
-    let push = |work: Work| {
-        while queued.load(Ordering::SeqCst) >= MAX_QUEUED_ITEMS {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        queued.fetch_add(1, Ordering::SeqCst);
-        send.send(work).is_ok()
+    let mut out = Outbound {
+        send,
+        queued,
+        requests,
+        held: std::collections::VecDeque::new(),
     };
     loop {
         let bytes = match read_message(&mut input) {
@@ -326,21 +398,21 @@ fn read_loop(
             Ok(Some(Line::Oversize)) => {
                 // The rest of the line was discarded; later lines still work.
                 let reply = error(Value::Null, -32600, "message exceeds 1 MiB");
-                if !push(Work::Reply(reply)) {
+                if !out.push(Work::Reply(reply)) {
                     return;
                 }
                 continue;
             }
-            Ok(None) => return,
+            Ok(None) => break,
             Err(e) => {
                 eprintln!("MCP input: {e}");
-                return;
+                break;
             }
         };
         let message = match serde_json::from_slice::<Value>(strip_bom(&bytes)) {
             Ok(message) => message,
             Err(_) => {
-                if !push(Work::Reply(error(Value::Null, -32700, "Parse error"))) {
+                if !out.push(Work::Reply(error(Value::Null, -32700, "Parse error"))) {
                     return;
                 }
                 continue;
@@ -369,28 +441,31 @@ fn read_loop(
             };
             if pending.contains_key(&id.to_string()) {
                 drop(pending);
-                let reply = error(id.clone(), -32600, "Duplicate pending request id");
-                if !push(Work::Reply(reply)) {
+                let reply = error(reply_id(Some(id)), -32600, "Duplicate pending request id");
+                if !out.push(Work::Reply(reply)) {
                     return;
                 }
                 continue;
             }
             pending.insert(id.to_string(), Arc::new(AtomicBool::new(false)));
         }
-        if queued.load(Ordering::SeqCst) >= MAX_QUEUED_REQUESTS {
+        if out.waiting_requests() >= MAX_QUEUED_REQUESTS {
             if let Some(id) = id {
                 state.finish(&id.to_string());
                 let busy = "Server busy; retry after outstanding requests complete";
-                if !push(Work::Reply(error(id, -32000, busy))) {
+                if !out.push(Work::Reply(error(reply_id(Some(&id)), -32000, busy))) {
                     return;
                 }
             }
             continue;
         }
-        if !push(Work::Message(message)) {
+        if !out.push(Work::Message(message)) {
             return;
         }
     }
+    // EOF: tell running tools first, then hand over what was held back.
+    state.closed.store(true, Ordering::SeqCst);
+    out.finish();
 }
 
 /// Serves MCP over stdin/stdout until EOF.
@@ -403,20 +478,26 @@ fn read_loop(
 /// observe or stop the input.
 ///
 /// A line over 1 MiB is discarded (memory stays bounded) and answered with a
-/// `-32600` error; the session continues with the next line.
+/// `-32600` error; the session continues with the next line. At most 16
+/// requests wait for the writer (more get "Server busy"); at most 1024 items
+/// (requests plus the reader's own error replies) are queued, and past that
+/// up to 16 more are held back while the reader keeps handling
+/// `notifications/cancelled` and EOF.
 pub fn run(handler: impl Handler) -> Result<()> {
     let interrupts = Arc::new(Interrupts::default());
     let reader_state = interrupts.clone();
     let output = Mutex::new(std::io::stdout());
     let (send, receive) = mpsc::channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    let reader_queued = queued.clone();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (reader_queued, reader_requests) = (queued.clone(), requests.clone());
     std::thread::spawn(move || {
         read_loop(
             std::io::stdin().lock(),
             &reader_state,
             &send,
             &reader_queued,
+            &reader_requests,
         );
         reader_state.closed.store(true, Ordering::SeqCst);
     });
@@ -425,6 +506,7 @@ pub fn run(handler: impl Handler) -> Result<()> {
         queued.fetch_sub(1, Ordering::SeqCst);
         match work {
             Work::Message(message) => {
+                requests.fetch_sub(1, Ordering::SeqCst);
                 for reply in handle(&mut server, &interrupts, message) {
                     write_response(&output, reply)?;
                 }
