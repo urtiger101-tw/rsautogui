@@ -154,3 +154,136 @@ pub fn describe(error: &Error) -> String {
 pub fn result(error: &Error) -> Value {
     report(error).to_result()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autogui::Point;
+
+    #[test]
+    fn describe_adds_recovery_hints_per_variant() {
+        let cases: Vec<(Error, &str)> = vec![
+            (Error::WindowNotFound, "windows_list"),
+            (
+                Error::PermissionDenied("SetForegroundWindow"),
+                "display_capture",
+            ),
+            (
+                Error::PermissionDenied("target window lost foreground focus"),
+                "capture",
+            ),
+            (
+                Error::PermissionDenied("app_launch disabled; set AUTOGUI_ALLOW_LAUNCH=1"),
+                "AUTOGUI_ALLOW_LAUNCH=1 to allow",
+            ),
+            (Error::PermissionDenied("other"), "integrity"),
+            (Error::FailSafe(Point::new(0, 0)), "corner"),
+            (Error::ImageNotFound, "scale"),
+            (Error::UnsupportedPlatform, "Windows"),
+            (Error::FeatureDisabled("opencv"), "feature"),
+            (Error::Input("enigo".into()), "session_status"),
+            (Error::Screenshot("dxgi".into()), "session_status"),
+            (
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for window state",
+                )),
+                "raise timeout",
+            ),
+        ];
+        for (error, hint) in cases {
+            let text = describe(&error);
+            assert!(text.starts_with(&error.to_string()), "{text}");
+            assert!(text.contains("Hint: "), "{text}");
+            assert!(text.contains(hint), "{text}");
+        }
+        // Typed cancellation: the clean inner message, then the hint.
+        assert_eq!(
+            describe(&crate::mcp::errors::cancelled()),
+            "request cancelled or client disconnected. Hint: request was cancelled or the client disconnected; no further input was sent"
+        );
+        for error in [
+            Error::InvalidArgument("capture expired; capture again"),
+            Error::Io(std::io::Error::other("disk")),
+        ] {
+            assert_eq!(describe(&error), error.to_string());
+        }
+    }
+
+    #[test]
+    fn errors_carry_stable_codes_and_retryability() {
+        let cases: Vec<(Error, &str, bool)> = vec![
+            (Error::WindowNotFound, "window_not_found", false),
+            (Error::ImageNotFound, "image_not_found", true),
+            (Error::FailSafe(Point::new(0, 0)), "fail_safe", true),
+            (
+                Error::PermissionDenied("SetForegroundWindow"),
+                "permission_denied",
+                true,
+            ),
+            (
+                Error::PermissionDenied("app_launch disabled; set AUTOGUI_ALLOW_LAUNCH=1"),
+                "permission_denied",
+                false,
+            ),
+            (
+                Error::InvalidArgument("x required"),
+                "invalid_argument",
+                false,
+            ),
+            (
+                Error::InvalidArgument("window moved during capture; retry"),
+                "invalid_argument",
+                true,
+            ),
+            (
+                crate::mcp::errors::invalid_arguments("unknown field"),
+                "invalid_argument",
+                false,
+            ),
+            (Error::Input("enigo".into()), "input_failed", true),
+            (Error::Screenshot("dxgi".into()), "capture_failed", true),
+            (Error::UnsupportedPlatform, "unsupported", false),
+            (Error::FeatureDisabled("opencv"), "unsupported", false),
+            (
+                Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "late")),
+                "timeout",
+                true,
+            ),
+            (crate::mcp::errors::cancelled(), "cancelled", true),
+            // Wording alone never means cancellation.
+            (
+                Error::Input("request cancelled or client disconnected".into()),
+                "input_failed",
+                true,
+            ),
+            (
+                Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+                "not_found",
+                false,
+            ),
+            (Error::Io(std::io::Error::other("disk")), "internal", false),
+        ];
+        for (error, code, retryable) in cases {
+            let r = crate::mcp::errors::result(&error);
+            assert_eq!(r["isError"], true);
+            let s = &r["structuredContent"];
+            assert_eq!(s["code"], code, "{error}");
+            assert_eq!(s["retryable"], retryable, "{error}");
+            // Typed I/O markers report their inner text without "io: ".
+            let message = error.to_string();
+            let expected = match &error {
+                Error::Io(e)
+                    if autogui_protocol::is_cancellation(e)
+                        || e.kind() == std::io::ErrorKind::InvalidInput =>
+                {
+                    e.to_string()
+                }
+                _ => message,
+            };
+            assert_eq!(s["message"], expected);
+            assert_eq!(r["content"][0]["text"], describe(&error));
+            assert_eq!(s["hint"].is_string(), !report(&error).hint.is_empty());
+        }
+    }
+}
