@@ -1,7 +1,7 @@
 //! Scoped-thread bands for the search passes. Results never depend on the
 //! thread count: bands are contiguous and returned in order.
 use crate::error::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 type Check<'a> = &'a mut dyn FnMut() -> Result<()>;
 
@@ -19,7 +19,7 @@ const PARALLEL_MIN_WORK: usize = 1 << 16;
 /// Run `job` over `items` split into contiguous bands on scoped threads,
 /// returning each band's final state in band order. Items of one band are
 /// visited in order. The calling thread works the first band and polls the
-/// fail-safe `check` before each item, then keeps polling it (about once a
+/// fail-safe `check` before each item, then keeps polling it (at least once a
 /// millisecond) until every other band has finished, stopping the other bands
 /// on error. A panicking band stops the others before the panic is resumed.
 pub(crate) fn parallel<I, S>(
@@ -49,6 +49,17 @@ impl Drop for AbortOnPanic<'_> {
     }
 }
 
+/// Counts a worker band as finished when it returns or unwinds. The joining
+/// caller reads the count instead of `JoinHandle::is_finished`, which turns
+/// true only after the thread has fully exited.
+struct Finished<'a>(&'a AtomicUsize);
+
+impl Drop for Finished<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// [`parallel`] with an explicit band count (clamped to `1..=items.len()`).
 fn parallel_bands<I, S>(
     items: Vec<I>,
@@ -72,13 +83,16 @@ where
     }
     bands.push(rest);
     let abort = AtomicBool::new(false);
-    let (init, job, abort) = (&init, &job, &abort);
+    let done = AtomicUsize::new(0);
+    let (init, job, abort, done) = (&init, &job, &abort, &done);
     std::thread::scope(|scope| {
         let mut bands = bands.into_iter();
         let first = bands.next().unwrap_or_default();
         let handles: Vec<_> = bands
             .map(|band| {
                 scope.spawn(move || {
+                    // Dropped last: the abort flag is set before the count.
+                    let _finished = Finished(done);
                     let _guard = AbortOnPanic(abort);
                     let mut state = init();
                     for item in band {
@@ -106,14 +120,21 @@ where
                 }
                 job(&mut state, item);
             }
-            // Keep honouring the fail-safe while the other bands finish.
-            while result.is_ok() && handles.iter().any(|h| !h.is_finished()) {
+            // Keep honouring the fail-safe while the other bands finish:
+            // yield for up to JOIN_SPIN (bands of equal size usually end
+            // together), then sleep between polls.
+            let joining = std::time::Instant::now();
+            while result.is_ok() && done.load(Ordering::Acquire) < handles.len() {
                 if let Err(error) = check() {
                     abort.store(true, Ordering::Relaxed);
                     result = Err(error);
                     break;
                 }
-                std::thread::sleep(JOIN_POLL);
+                if joining.elapsed() < JOIN_SPIN {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(JOIN_POLL);
+                }
             }
             state
         };
@@ -129,8 +150,15 @@ where
     })
 }
 
-/// How often the caller polls the fail-safe while waiting for other bands.
-const JOIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+/// How long the caller yields (polling the fail-safe and the finished count
+/// between yields) before it sleeps between polls.
+const JOIN_SPIN: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Sleep between fail-safe polls after [`JOIN_SPIN`]. `thread::sleep` is
+/// high-resolution (about 0.5 ms for this request on Windows). Not
+/// `park_timeout`: on Windows its timeout rounds up to the 15.6 ms system
+/// tick, which would poll the fail-safe far less than once a millisecond.
+const JOIN_POLL: std::time::Duration = std::time::Duration::from_micros(250);
 
 #[cfg(test)]
 mod tests {
@@ -223,6 +251,33 @@ mod tests {
             visited.load(Ordering::Relaxed) < 300,
             "workers kept running"
         );
+    }
+
+    /// While the caller waits for slow bands it keeps polling the fail-safe
+    /// about once a millisecond or more often: well over 15 polls in a 60 ms
+    /// wait. A `park_timeout(1 ms)` wait polls about 4 times on Windows
+    /// (15.6 ms system tick).
+    #[test]
+    fn fail_safe_is_polled_often_while_waiting_for_slow_bands() {
+        let mut checks = 0;
+        let start = std::time::Instant::now();
+        parallel_bands(
+            (0..4).collect(),
+            4,
+            || (),
+            |_, item: usize| {
+                if item > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+            },
+            &mut || {
+                checks += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let waited = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(checks >= 15, "{checks} polls in {waited:.1} ms");
     }
 
     /// Keeps the default panic hook quiet for this module's deliberate

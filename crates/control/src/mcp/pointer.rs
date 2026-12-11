@@ -338,6 +338,10 @@ pub(super) fn call(
             "cursor moved before input; capture again",
         ));
     }
+    // drag_path: every waypoint, not only the ends, must show the target.
+    if let (Some(window), PointerAction::Path(points, _, _)) = (window.as_ref(), &a.action) {
+        crate::cover::require_points_shown(window, points, super::input::COVERED_INPUT)?;
+    }
     // Commit point: every proof and cursor check passed and the first
     // button or wheel event follows immediately. The marker window is
     // click-through and excluded from capture, so it cannot affect them.
