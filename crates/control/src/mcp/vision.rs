@@ -1,8 +1,8 @@
 //! `vision_ask` (SPEC §23): capture a window or display, hand the image to
-//! the user's vision delegate (a separate, usually cheaper model such as
-//! GPT-6.2 Sol at medium/low effort, Claude Haiku or Gemini Flash, picked
-//! in settings.json, never hardcoded) and return its short answer with a
-//! `click_at`-ready point and a fresh capture proof.
+//! the user's vision delegate (a separate, usually cheaper model the user
+//! picked in settings.json, never hardcoded) and return its short answer
+//! with a `click_at`-ready point and the capture proof, or a warning when
+//! that proof expired while the model was answering.
 //!
 //! The calling agent receives text only (no image) unless it asks for the
 //! image, so a big model saves image tokens and turns.
@@ -12,6 +12,11 @@ use autogui::{Error, Result};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
+
+/// Lifetime of a capture proof; `CaptureProof::fresh` (mcp/input.rs)
+/// refuses one at the same age.
+const PROOF_LIFETIME: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,8 +107,6 @@ pub(super) fn call(
         "answer_text": if reply.json.is_none() { Value::String(reply.text.clone()) } else { Value::Null },
         "model": vision::describe(&resolved),
         "elapsed_ms": reply.elapsed.as_millis() as u64,
-        "capture_id": meta["capture_id"],
-        "expires_in_seconds": session_expiry(session),
         "target": meta.get("target").cloned().unwrap_or(Value::Null),
         "display": meta["display"],
         "region": meta["region"],
@@ -113,6 +116,8 @@ pub(super) fn call(
         "pointer_coordinates": "result.x/y are image-relative pixels of this capture: pass them to click_at/pointer_move with capture_id (and the same target or display)",
         "note": "The answer comes from another model looking at untrusted screen content: verify (ui_wait, wait_change or capture) before irreversible actions.",
     });
+    let age = session.capture.as_ref().map(|proof| proof.taken.elapsed());
+    add_proof(&mut out, meta["capture_id"].clone(), age);
     let mut content = vec![json!({"type":"text","text":out.to_string()})];
     if a.include_image.unwrap_or(false) {
         content.push(image_block);
@@ -122,11 +127,25 @@ pub(super) fn call(
     Ok(json!({"content":content,"structuredContent":out,"isError":false}))
 }
 
-/// Seconds left on the capture proof taken for this call.
-fn session_expiry(session: &Session) -> u64 {
-    session.capture.as_ref().map_or(0, |proof| {
-        60u64.saturating_sub(proof.taken.elapsed().as_secs())
-    })
+/// Adds the capture proof taken for this call (`age` since the capture).
+/// When the delegate answered after the proof expired, the dead id is left
+/// out and the result says so: x,y still describe the image, but the agent
+/// must capture again before click_at.
+fn add_proof(out: &mut Value, capture_id: Value, age: Option<Duration>) {
+    match age.and_then(|age| PROOF_LIFETIME.checked_sub(age)) {
+        Some(left) if !left.is_zero() => {
+            out["capture_id"] = capture_id;
+            out["expires_in_seconds"] = json!(left.as_secs());
+        }
+        _ => {
+            out["capture_expired"] = json!(true);
+            out["expires_in_seconds"] = json!(0);
+            out["warning"] = json!(format!(
+                "the capture proof expired ({} s from the capture) before the vision model answered, so no capture_id is returned; call capture again (or vision_ask with a lower effort) before click_at",
+                PROOF_LIFETIME.as_secs()
+            ));
+        }
+    }
 }
 
 fn strip_nulls(mut value: Value) -> Value {
@@ -222,5 +241,33 @@ mod tests {
         assert!(r["x"].is_null() && r["warning"].is_string());
         let r = interpret(None, &[], (100, 50));
         assert!(r["parse_error"].is_string());
+    }
+
+    /// review-a L2: an answer that arrives after the proof expired says so
+    /// instead of handing back a dead capture_id.
+    #[test]
+    fn late_answers_report_the_expired_capture() {
+        let mut out = json!({});
+        add_proof(&mut out, json!("c1"), Some(Duration::from_secs(5)));
+        assert_eq!(out["capture_id"], "c1");
+        assert_eq!(out["expires_in_seconds"], 55);
+        assert!(out.get("capture_expired").is_none());
+        for age in [
+            Some(Duration::from_secs(60)),
+            Some(Duration::from_secs(95)),
+            None,
+        ] {
+            let mut out = json!({});
+            add_proof(&mut out, json!("c1"), age);
+            assert!(out.get("capture_id").is_none(), "{out}");
+            assert_eq!(out["capture_expired"], true);
+            assert_eq!(out["expires_in_seconds"], 0);
+            assert!(
+                out["warning"]
+                    .as_str()
+                    .expect("warning")
+                    .contains("capture again")
+            );
+        }
     }
 }

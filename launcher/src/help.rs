@@ -141,10 +141,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "vision",
         usage: "vision [list|preset <codex|claude|agy>|default <name>|remove <name>|test [name]] [--model M] [--effort E] [--name N] [--default] [--image F]",
         summary: t(
-            "Set up the vision delegate: the model CLI on your own plan that MCP vision_ask and window_find ask (no model is built in)",
-            "設定視覺委派模型：MCP vision_ask 與 window_find 使用的模型 CLI（使用你自己的訂閱方案，不內建任何模型）",
+            "Set up the vision delegate: the model CLI on your own plan that MCP vision_ask and window_find ask (no model is built in; without --model/--effort the CLI's own default is used)",
+            "設定視覺委派模型：MCP vision_ask 與 window_find 使用的模型 CLI（使用你自己的訂閱方案，不內建任何模型；不給 --model／--effort 時使用該 CLI 自己的預設值）",
         ),
-        example: "vision preset codex --model gpt-6.2-sol --effort medium",
+        example: "vision preset codex --model <model> --effort medium",
     },
     CommandSpec {
         name: "window",

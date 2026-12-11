@@ -188,6 +188,7 @@ fn profiles_json(config: &VisionConfig) -> Value {
         "profiles": profiles,
         "env_overrides": overrides,
         "settings_path": user_config::settings_path(),
+        "warnings": vision::key_warnings(config),
     })
 }
 
@@ -206,12 +207,15 @@ fn report(config: &VisionConfig, message: &str, json_output: bool) {
 }
 
 fn print_profiles(config: &VisionConfig) {
+    for warning in vision::key_warnings(config) {
+        eprintln!("{}: {warning}", tr!("warning", "警告"));
+    }
     if config.profiles.is_empty() {
         println!(
             "{}",
             tr!(
-                "No vision profile. Example: autogui-control vision preset codex --model gpt-6.2-sol --effort medium",
-                "尚無視覺設定檔。範例：autogui-control vision preset codex --model gpt-6.2-sol --effort medium"
+                "No vision profile. Example: autogui-control vision preset codex --model <model> --effort medium (without --model/--effort the CLI's own default is used)",
+                "尚無視覺設定檔。範例：autogui-control vision preset codex --model <模型> --effort medium（不給 --model／--effort 時使用該 CLI 自己的預設值）"
             )
         );
         return;

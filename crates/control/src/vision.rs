@@ -10,29 +10,36 @@
 //! supply a command.
 //!
 //! ```json
-//! {"vision": {"default": "sol-medium", "profiles": {"sol-medium": {
+//! {"vision": {"default": "codex", "profiles": {"codex": {
 //!   "command": ["codex", "exec", "--ignore-user-config", "--ephemeral",
 //!               "--skip-git-repo-check", "--sandbox", "read-only",
+//!               "--disable", "plugins", "...",
 //!               "{model_args}", "{effort_args}", "{image_args}",
 //!               "-o", "{output}", "-"],
 //!   "model_args": ["-m", "{model}"],
 //!   "effort_args": ["-c", "model_reasoning_effort={effort}"],
 //!   "image_args": ["-i", "{image}"],
-//!   "model": "gpt-6.2-sol", "effort": "medium"}}}}
+//!   "model": "<model>", "effort": "medium"}}}}
 //! ```
 //!
 //! Placeholders: `{model}`, `{effort}`, `{image}` (absolute path of the
 //! screenshot), `{dir}` (the per-call working directory), `{output}` (a file
-//! the command may write its final answer to; otherwise stdout is used) and
-//! `{prompt}` (when absent, the prompt is written to stdin). A command
-//! element that is exactly `{model_args}`, `{effort_args}` or `{image_args}`
-//! expands to that list when the value exists and to nothing otherwise, so a
-//! profile without a model leaves the CLI on its own default.
+//! the command may write its final answer to; otherwise stdout is used),
+//! `{prompt}` and `{prompt_file}` (a UTF-8 file holding the prompt). When
+//! neither prompt placeholder is used, the prompt is written to stdin. A
+//! `.cmd`/`.bat` program (an npm shim) cannot take a multi-line argument, so
+//! there `{prompt}` becomes a one-line pointer and the full prompt goes to
+//! stdin. A command element that is exactly `{model_args}`, `{effort_args}`
+//! or `{image_args}` expands to that list when the value exists and to
+//! nothing otherwise, so a profile without a model leaves the CLI on its own
+//! default.
 //!
 //! `AUTOGUI_VISION_PROFILE`, `AUTOGUI_VISION_MODEL` and
 //! `AUTOGUI_VISION_EFFORT` override the file for one process, for example in
-//! one host's MCP `env` block. The child gets `AUTOGUI_VISION_CHILD=1`; an
-//! autogui MCP server started under it refuses every input tool, so the
+//! one host's MCP `env` block. The child gets `AUTOGUI_VISION_CHILD=1` and
+//! runs in a job object named `Local\AutoGui.VisionDelegate.<n>`; an autogui
+//! server started anywhere in that tree (even by a CLI that strips the
+//! environment for its MCP servers) refuses every input tool, so the
 //! delegate model can look but never drive the desktop.
 use autogui::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -41,6 +48,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -52,10 +60,12 @@ pub(crate) const CHILD_ENV: &str = "AUTOGUI_VISION_CHILD";
 
 /// Reasoning efforts accepted from tools and the environment.
 pub(crate) const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-/// Default and maximum time one delegate call may take.
+/// Default and maximum time one delegate call may take. The capture proof
+/// `vision_ask` returns lasts only 60 s from the capture, so an answer that
+/// takes longer comes back marked `capture_expired` (SPEC §23.2).
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const MAX_TIMEOUT_SECS: f64 = 600.0;
-/// Most bytes of answer kept (stdout or the output file).
+/// Most bytes of answer kept (the end of stdout or of the output file).
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 /// Characters of answer text returned to the agent.
 const MAX_ANSWER_CHARS: usize = 4000;
@@ -68,6 +78,66 @@ pub struct VisionConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     pub profiles: BTreeMap<String, Profile>,
+    /// Keys this version does not know, written back unchanged.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Keys of the `vision` section and of a profile.
+const SECTION_KEYS: &[&str] = &["default", "profiles"];
+const PROFILE_KEYS: &[&str] = &[
+    "command",
+    "model_args",
+    "effort_args",
+    "image_args",
+    "model",
+    "effort",
+    "timeout",
+    "description",
+];
+
+/// Edit distance, for spotting misspelt keys.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (previous + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            previous = above;
+        }
+    }
+    row[b.len()]
+}
+
+/// Warnings for unknown keys of the `vision` section that look like a
+/// mistake: a misspelt section key, or a profile key outside any profile.
+/// Other unknown keys (notes, comments) are kept without a warning.
+pub(crate) fn key_warnings(config: &VisionConfig) -> Vec<String> {
+    config
+        .extra
+        .keys()
+        .filter_map(|key| {
+            let lower = key.to_lowercase();
+            if let Some(known) = SECTION_KEYS
+                .iter()
+                .find(|k| lower == **k || distance(&lower, k) <= 2)
+            {
+                return Some(format!(
+                    "unknown key \"{key}\" in the vision section of settings.json (did you mean \"{known}\"?); it is ignored"
+                ));
+            }
+            PROFILE_KEYS.contains(&lower.as_str()).then(|| {
+                format!(
+                    "\"{key}\" belongs inside a profile (vision.profiles.<name>.{lower}); at the vision level it is ignored"
+                )
+            })
+        })
+        .collect()
 }
 
 /// One way to reach a model.
@@ -133,10 +203,16 @@ pub(crate) fn load() -> Result<VisionConfig> {
     }
 }
 
-/// True inside a delegate's process tree.
+/// True inside a delegate's process tree: `AUTOGUI_VISION_CHILD=1`, or
+/// membership of a delegate job object, which a CLI cannot strip the way
+/// it strips the environment of the MCP servers it starts.
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
 pub(crate) fn inside_delegate() -> bool {
+    // Job membership is inherited at process creation and never ends, so
+    // one check per process is enough.
+    static IN_DELEGATE_JOB: OnceLock<bool> = OnceLock::new();
     std::env::var_os(CHILD_ENV).is_some_and(|v| v == "1")
+        || *IN_DELEGATE_JOB.get_or_init(job::current_process_in_delegate_job)
 }
 
 fn valid_effort(effort: &str) -> bool {
@@ -231,6 +307,7 @@ pub(crate) struct Vars {
     pub dir: String,
     pub output: String,
     pub prompt: String,
+    pub prompt_file: String,
 }
 
 fn substitute(arg: &str, vars: &Vars) -> Result<String> {
@@ -256,13 +333,20 @@ fn substitute(arg: &str, vars: &Vars) -> Result<String> {
             out = out.replace(key, value.ok_or(Error::InvalidArgument(missing))?);
         }
     }
+    // The prompt goes last so text inside it is never expanded.
     Ok(out
         .replace("{dir}", &vars.dir)
         .replace("{output}", &vars.output)
+        .replace("{prompt_file}", &vars.prompt_file)
         .replace("{prompt}", &vars.prompt))
 }
 
-/// The argument list for one call and whether the prompt goes to stdin.
+fn uses(profile: &Profile, placeholder: &str) -> bool {
+    profile.command.iter().any(|a| a.contains(placeholder))
+}
+
+/// The argument list for one call and whether the prompt goes to stdin
+/// (when the command has neither `{prompt}` nor `{prompt_file}`).
 pub(crate) fn expand(profile: &Profile, vars: &Vars) -> Result<(Vec<String>, bool)> {
     let mut args = Vec::new();
     for arg in &profile.command {
@@ -282,13 +366,42 @@ pub(crate) fn expand(profile: &Profile, vars: &Vars) -> Result<(Vec<String>, boo
             None => args.push(substitute(arg, vars)?),
         }
     }
-    let stdin = !profile.command.iter().any(|a| a.contains("{prompt}"));
+    let stdin = !uses(profile, "{prompt}") && !uses(profile, "{prompt_file}");
     Ok((args, stdin))
 }
 
-/// Whether the profile writes its answer to `{output}`.
-fn uses_output(profile: &Profile) -> bool {
-    profile.command.iter().any(|a| a.contains("{output}"))
+/// Whether `program` is run through cmd.exe (a `.cmd`/`.bat` file, such as
+/// an npm shim). cmd.exe re-parses the command line, so an argument cannot
+/// hold a line break and the whole line is limited to 8191 characters.
+fn is_batch(program: &Path) -> bool {
+    cfg!(windows)
+        && program
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// [`expand`] for the resolved program. A batch program gets a one-line
+/// pointer for `{prompt}` and the full prompt on stdin (most model CLIs
+/// append piped stdin to a prompt argument); real executables get the
+/// prompt itself.
+pub(crate) fn command_line(
+    profile: &Profile,
+    vars: &Vars,
+    batch: bool,
+) -> Result<(Vec<String>, bool)> {
+    if !(batch && uses(profile, "{prompt}")) {
+        return expand(profile, vars);
+    }
+    let pointer = Vars {
+        prompt: format!(
+            "The full instructions are on standard input (also saved in {}); follow them.",
+            vars.prompt_file
+        ),
+        ..vars.clone()
+    };
+    let (args, _) = expand(profile, &pointer)?;
+    Ok((args, true))
 }
 
 /// The instructions sent with every image question.
@@ -324,6 +437,7 @@ pub(crate) fn image_prompt(
          Reply with exactly one JSON object and nothing else:\n\
          {{\"found\": true|false, \"answer\": \"short answer\", \"mark\": <box number or null>, \
          \"x\": <image x or null>, \"y\": <image y or null>, \"confidence\": <0..1>}}\n\
+         Write \"answer\" in the same language as the question (keep text quoted from the screen as it is).\n\
          Give mark when a numbered box is the target; give x,y (image pixels) for a point to click when there is no box.\n"
     ));
     prompt
@@ -342,25 +456,52 @@ pub(crate) fn choice_prompt(hint: &str, candidates: &[String]) -> String {
     }
     prompt.push_str(&format!(
         "\nThe agent wants: {hint}\n\nReply with exactly one JSON object and nothing else: \
-         {{\"choice\": <window number or null>, \"reason\": \"short reason\"}}\n"
+         {{\"choice\": <window number or null>, \"reason\": \"short reason\"}}\n\
+         Write \"reason\" in the same language as the agent's request.\n"
     ));
     prompt
 }
 
 /// The last top-level JSON object in `text` (models sometimes wrap it in
-/// prose or ```json fences). Objects nested inside it are skipped.
+/// prose or ```json fences). Only brace-balanced spans that start outside
+/// any other span count: an object nested in a malformed outer object is
+/// never taken as the answer, and an unclosed `{` ends the search.
 pub(crate) fn last_json_object(text: &str) -> Option<Map<String, Value>> {
-    let mut pos = 0;
     let mut last = None;
-    while let Some(offset) = text[pos..].find('{') {
-        let start = pos + offset;
-        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
-        match stream.next() {
-            Some(Ok(Value::Object(map))) => {
-                last = Some(map);
-                pos = start + stream.byte_offset();
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if depth == 0 {
+            if c == '{' {
+                depth = 1;
+                start = i;
             }
-            _ => pos = start + 1,
+            continue;
+        }
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    // A balanced span that is not valid JSON is skipped whole.
+                    if let Ok(map) = serde_json::from_str(&text[start..=i]) {
+                        last = Some(map);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     last
@@ -374,13 +515,44 @@ pub(crate) struct Reply {
     pub elapsed: Duration,
 }
 
-/// Cuts `text` to the answer size returned to the agent.
+/// Cuts `text` to the answer size returned to the agent, keeping the end:
+/// a CLI's final answer follows its progress output.
 fn clip(text: &str) -> String {
     let trimmed = text.trim();
-    match trimmed.char_indices().nth(MAX_ANSWER_CHARS) {
-        Some((i, _)) => format!("{}…", &trimmed[..i]),
-        None => trimmed.to_owned(),
+    let extra = trimmed.chars().count().saturating_sub(MAX_ANSWER_CHARS);
+    match trimmed.char_indices().nth(extra) {
+        Some((i, _)) if extra > 0 => format!("…{}", &trimmed[i..]),
+        _ => trimmed.to_owned(),
     }
+}
+
+/// Reads `pipe` to its end, so the child never writes into a closed pipe,
+/// and keeps only the last `keep` bytes.
+fn read_tail(mut pipe: impl Read, keep: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 2 * keep {
+                    buf.drain(..buf.len() - keep);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if buf.len() > keep {
+        buf.drain(..buf.len() - keep);
+    }
+    buf
+}
+
+/// The text of the last [`MAX_ANSWER_BYTES`] of `bytes`.
+fn tail_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_ANSWER_BYTES)..]).into_owned()
 }
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -404,9 +576,47 @@ impl WorkDir {
 }
 
 impl Drop for WorkDir {
+    /// The delegate tree has ended by now ([`stop`]); a virus scanner or
+    /// indexer may still hold the screenshot for a moment, so retry briefly.
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        for _ in 0..20 {
+            match std::fs::remove_dir_all(&self.0) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => return,
+            }
+        }
     }
+}
+
+/// Ends the child and everything in its job, and waits until they are gone
+/// so the work dir (their current directory) can be removed.
+fn stop(child: &mut std::process::Child, job: Option<job::Job>) {
+    if let Some(job) = &job {
+        job.terminate();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(job) = &job {
+        job.wait_empty(Duration::from_secs(5));
+    }
+}
+
+/// A delegate that could not be started: a setup problem (never a bad tool
+/// argument), named by profile and program.
+fn spawn_error(profile: &str, program: &Path, e: &std::io::Error) -> Error {
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => e.kind(),
+        _ => std::io::ErrorKind::Other,
+    };
+    Error::Io(std::io::Error::new(
+        kind,
+        format!(
+            "vision profile '{profile}' could not start {}: {e}; fix the profile's command in settings.json, then run `autogui-control vision test {profile}`",
+            program.display()
+        ),
+    ))
 }
 
 /// Finds `program` like a shell would: a path as given, otherwise each PATH
@@ -468,6 +678,8 @@ pub(crate) fn ask(
     };
     let output = dir.0.join("answer.txt");
     let prompt = prompt_for(image_path.as_deref());
+    let prompt_file = dir.0.join("prompt.txt");
+    std::fs::write(&prompt_file, &prompt)?;
     let vars = Vars {
         model: resolved.model.clone(),
         effort: resolved.effort.clone(),
@@ -475,10 +687,14 @@ pub(crate) fn ask(
         dir: dir.0.display().to_string(),
         output: output.display().to_string(),
         prompt: prompt.clone(),
+        prompt_file: prompt_file.display().to_string(),
     };
-    let (args, stdin) = expand(&resolved.profile, &vars)?;
+    let (args, _) = expand(&resolved.profile, &vars)?;
     let program = find_program(&args[0])?;
+    let (args, stdin) = command_line(&resolved.profile, &vars, is_batch(&program))?;
     check()?;
+    // Named before the spawn, so the child is marked as soon as possible.
+    let job = job::Job::new();
     let started = Instant::now();
     let mut command = Command::new(&program);
     command
@@ -494,13 +710,11 @@ pub(crate) fn ask(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command.spawn().map_err(|e| {
-        Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("could not start vision command {}: {e}", program.display()),
-        ))
-    })?;
-    let job = job::Job::adopt(&child);
+    let mut child = command
+        .spawn()
+        .map_err(|e| spawn_error(&resolved.name, &program, &e))?;
+    // Without a job (Windows refused one) only the child is killed on timeout.
+    let job = job.filter(|job| job.assign(&child));
     if stdin && let Some(mut pipe) = child.stdin.take() {
         // A large prompt must not block: write it on its own thread.
         let text = prompt.into_bytes();
@@ -510,11 +724,8 @@ pub(crate) fn ask(
     }
     let reader = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.take(MAX_ANSWER_BYTES as u64 * 4).read_to_end(&mut buf);
-            }
-            buf
+            pipe.map(|pipe| read_tail(pipe, MAX_ANSWER_BYTES))
+                .unwrap_or_default()
         })
     };
     let out = reader(
@@ -531,16 +742,19 @@ pub(crate) fn ask(
     );
     let status = loop {
         if let Err(e) = check() {
-            let _ = child.kill();
-            drop(job);
+            stop(&mut child, job);
             return Err(e);
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop(&mut child, job);
+                return Err(Error::Io(e));
+            }
         }
         if started.elapsed() >= resolved.timeout {
-            let _ = child.kill();
-            drop(job);
+            stop(&mut child, job);
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
@@ -552,7 +766,7 @@ pub(crate) fn ask(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    drop(job); // also ends helpers the CLI left behind
+    stop(&mut child, job); // also ends helpers the CLI left behind
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     if !status.success() {
@@ -572,13 +786,13 @@ pub(crate) fn ask(
         ))));
     }
     let mut text = String::new();
-    if uses_output(&resolved.profile)
-        && let Ok(bytes) = std::fs::read(&output)
+    if uses(&resolved.profile, "{output}")
+        && let Ok(file) = std::fs::File::open(&output)
     {
-        text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_ANSWER_BYTES)]).into_owned();
+        text = tail_text(&read_tail(file, MAX_ANSWER_BYTES));
     }
     if text.trim().is_empty() {
-        text = String::from_utf8_lossy(&stdout[..stdout.len().min(MAX_ANSWER_BYTES)]).into_owned();
+        text = tail_text(&stdout);
     }
     let json = last_json_object(&text);
     Ok(Reply {
@@ -602,6 +816,9 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
     let mut profile = match kind {
         // ChatGPT plans through the Codex CLI. --ignore-user-config keeps the
         // user's MCP servers and sandbox settings out; read-only sandbox.
+        // Plugins (installed and remote) still start their own MCP servers
+        // without that config, and apps, computer use and browser use are
+        // tools a look-only delegate must not have: all are turned off.
         "codex" => Profile {
             command: s(&[
                 "codex",
@@ -611,6 +828,16 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
+                "--disable",
+                "plugins",
+                "--disable",
+                "remote_plugin",
+                "--disable",
+                "apps",
+                "--disable",
+                "computer_use",
+                "--disable",
+                "browser_use",
                 "{model_args}",
                 "{effort_args}",
                 "{image_args}",
@@ -624,17 +851,23 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
             description: Some("Codex CLI (ChatGPT plan)".into()),
             ..Profile::default()
         },
-        // Claude plans through Claude Code: no MCP servers, only the Read
-        // tool (to open the screenshot), no saved session.
+        // Claude plans through Claude Code: safe mode (no installed plugins,
+        // hooks, skills or CLAUDE.md), no MCP servers, no Claude in Chrome,
+        // only the Read tool (to open the screenshot), no saved session.
         "claude" => Profile {
             command: s(&[
                 "claude",
                 "-p",
                 "{model_args}",
                 "{effort_args}",
+                "--safe-mode",
                 "--strict-mcp-config",
+                "--no-chrome",
+                "--tools",
+                "Read",
                 "--allowedTools",
                 "Read",
+                "--disable-slash-commands",
                 "--no-session-persistence",
                 "--output-format",
                 "text",
@@ -644,7 +877,10 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
             description: Some("Claude Code CLI (Claude plan)".into()),
             ..Profile::default()
         },
-        // Google plans through the Antigravity CLI, in plan mode.
+        // Google plans through the Antigravity CLI, in plan mode. agy has no
+        // per-run switch for plugins or MCP servers (only admin policy or
+        // `agy mcp disable`, which changes the user's setup); the delegate
+        // job still makes an autogui server under it refuse input.
         "agy" => Profile {
             command: s(&[
                 "agy",
@@ -691,44 +927,138 @@ pub(crate) fn preset(kind: &str, model: Option<&str>, effort: Option<&str>) -> R
 #[cfg(windows)]
 mod job {
     //! A kill-on-close job object, so a timed-out or cancelled delegate takes
-    //! its helpers (node, model sandboxes) with it.
+    //! its helpers (node, model sandboxes) with it. The job is named
+    //! `Local\AutoGui.VisionDelegate.<slot>` so that any process in the
+    //! delegate's tree can tell it is one, even when the CLI starts its MCP
+    //! servers with a stripped environment (no `AUTOGUI_VISION_CHILD`).
+    //!
+    //! Limits: the check needs the `Local\` (per-session) namespace, so a
+    //! process inside an AppContainer cannot see the names; a process started
+    //! outside the tree on the delegate's behalf (a service, a COM server, an
+    //! already-running daemon) is not in the job; and if another program
+    //! holds every slot name, the job is unnamed and only the environment
+    //! variable marks the tree. The child is assigned right after it starts,
+    //! before it can have read its configuration or started a server.
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
     };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    pub(super) struct Job(HANDLE);
+    /// Concurrent delegates per Windows session.
+    const SLOTS: u32 = 64;
+    /// `JOB_OBJECT_QUERY` (winnt.h; windows-sys keeps it in SystemServices).
+    const JOB_OBJECT_QUERY: u32 = 0x0004;
+
+    fn slot_name(slot: u32) -> Vec<u16> {
+        format!("Local\\AutoGui.VisionDelegate.{slot}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect()
+    }
+
+    pub(super) struct Job {
+        handle: HANDLE,
+    }
 
     impl Job {
-        /// Puts `child` in a new job; `None` when Windows refuses (the
-        /// child then runs without one and only it is killed on timeout).
-        pub(super) fn adopt(child: &std::process::Child) -> Option<Self> {
-            // SAFETY: no security attributes, no name; returns null on failure.
-            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() {
-                return None;
-            }
-            let job = Self(handle);
+        /// A new kill-on-close job, named after the first free slot (unnamed
+        /// when none is free); `None` when Windows refuses a job.
+        pub(super) fn new() -> Option<Self> {
+            let job = match Self::named() {
+                Some((job, _slot)) => job,
+                None => {
+                    // SAFETY: no security attributes, no name; null on failure.
+                    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+                    if handle.is_null() {
+                        return None;
+                    }
+                    Self { handle }
+                }
+            };
             // SAFETY: zeroed is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             // SAFETY: `info` is a live struct of the size passed.
             let ok = unsafe {
                 SetInformationJobObject(
-                    job.0,
+                    job.handle,
                     JobObjectExtendedLimitInformation,
                     (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             };
-            // SAFETY: both handles are live: the job above and the child's
-            // process handle owned by `child`.
-            (ok != 0
-                && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } != 0)
-                .then_some(job)
+            (ok != 0).then_some(job)
+        }
+
+        /// A job this call created under a free slot name, and its slot. A
+        /// name that already exists belongs to another delegate (or another
+        /// program) and is never reused.
+        pub(super) fn named() -> Option<(Self, u32)> {
+            (0..SLOTS).find_map(|slot| {
+                let name = slot_name(slot);
+                // SAFETY: clears the thread's last-error value; no pointers.
+                unsafe { SetLastError(0) };
+                // SAFETY: `name` is a live NUL-terminated UTF-16 string; no
+                // security attributes; returns null on failure.
+                let handle = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
+                if handle.is_null() {
+                    return None;
+                }
+                // SAFETY: reads the thread's last-error value set just above.
+                if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                    // SAFETY: `handle` was opened just above and is closed once.
+                    unsafe { CloseHandle(handle) };
+                    return None;
+                }
+                Some((Self { handle }, slot))
+            })
+        }
+
+        /// Puts `child` in the job; false when Windows refuses.
+        pub(super) fn assign(&self, child: &std::process::Child) -> bool {
+            // SAFETY: both handles are live: the job owned by `self` and the
+            // child's process handle owned by `child`.
+            unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle() as HANDLE) != 0 }
+        }
+
+        /// Ends every process in the job.
+        pub(super) fn terminate(&self) {
+            // SAFETY: the job handle is live and has JOB_OBJECT_TERMINATE.
+            unsafe { TerminateJobObject(self.handle, 1) };
+        }
+
+        /// Waits (at most `limit`) until no process of the job is running.
+        pub(super) fn wait_empty(&self, limit: Duration) {
+            let started = Instant::now();
+            loop {
+                // SAFETY: zeroed is a valid JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+                    unsafe { std::mem::zeroed() };
+                // SAFETY: `info` is a live, writable struct of the size passed;
+                // the job handle is live and has JOB_OBJECT_QUERY.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle,
+                        JobObjectBasicAccountingInformation,
+                        (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || info.ActiveProcesses == 0 || started.elapsed() >= limit {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -736,8 +1066,36 @@ mod job {
         fn drop(&mut self) {
             // SAFETY: the handle came from CreateJobObjectW and is closed once;
             // closing it kills every process still in the job.
-            unsafe { CloseHandle(self.0) };
+            unsafe { CloseHandle(self.handle) };
         }
+    }
+
+    /// Whether this process belongs to a delegate job of any autogui server
+    /// in this session.
+    pub(super) fn current_process_in_delegate_job() -> bool {
+        let mut in_any: windows_sys::core::BOOL = 0;
+        // SAFETY: the pseudo handle of this process; a null job asks about
+        // any job; `in_any` is a live BOOL.
+        let ok = unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_any) };
+        if ok != 0 && in_any == 0 {
+            return false;
+        }
+        (0..SLOTS).any(|slot| {
+            let name = slot_name(slot);
+            // SAFETY: `name` is a live NUL-terminated UTF-16 string; returns
+            // null when no such job exists or access is denied.
+            let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
+            if handle.is_null() {
+                return false;
+            }
+            let mut member: windows_sys::core::BOOL = 0;
+            // SAFETY: the pseudo handle of this process, a live job handle
+            // opened with JOB_OBJECT_QUERY and a live BOOL.
+            let ok = unsafe { IsProcessInJob(GetCurrentProcess(), handle, &mut member) };
+            // SAFETY: `handle` was opened just above and is closed once.
+            unsafe { CloseHandle(handle) };
+            ok != 0 && member != 0
+        })
     }
 }
 
@@ -745,9 +1103,17 @@ mod job {
 mod job {
     pub(super) struct Job;
     impl Job {
-        pub(super) fn adopt(_: &std::process::Child) -> Option<Self> {
+        pub(super) fn new() -> Option<Self> {
             None
         }
+        pub(super) fn assign(&self, _: &std::process::Child) -> bool {
+            false
+        }
+        pub(super) fn terminate(&self) {}
+        pub(super) fn wait_empty(&self, _: std::time::Duration) {}
+    }
+    pub(super) fn current_process_in_delegate_job() -> bool {
+        false
     }
 }
 
@@ -772,6 +1138,7 @@ mod tests {
         VisionConfig {
             default: Some("sol".into()),
             profiles,
+            ..VisionConfig::default()
         }
     }
 
@@ -852,6 +1219,7 @@ mod tests {
             dir: "D".into(),
             output: "D\\answer.txt".into(),
             prompt: "P".into(),
+            prompt_file: "D\\prompt.txt".into(),
         }
     }
 
@@ -1028,5 +1396,361 @@ mod tests {
         resolved.profile = failing;
         let err = ask(&resolved, &|_| String::new(), None, &|| Ok(())).expect_err("exit 3");
         assert!(err.to_string().contains("boom"), "{err}");
+    }
+
+    fn resolved_with(command: Vec<String>, timeout: Duration) -> Resolved {
+        Resolved {
+            name: "fake".into(),
+            profile: Profile {
+                command,
+                ..Profile::default()
+            },
+            model: None,
+            effort: None,
+            timeout,
+        }
+    }
+
+    /// A fresh folder for one test's fake delegate scripts.
+    fn script_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("autogui-vision-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    /// review-a M3: `{prompt}` given to a .cmd/.bat program (an npm shim).
+    /// Every real prompt has line breaks, which cmd.exe cannot take as an
+    /// argument: the full prompt goes to stdin instead.
+    #[cfg(windows)]
+    #[test]
+    fn prompt_argument_reaches_a_batch_shim() {
+        let dir = script_dir("shim");
+        let script = dir.join("fake-agy.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho %*> \"%~dp0args.txt\"\r\nmore > \"%~dp0stdin.txt\"\r\necho {\"found\":true,\"answer\":\"ok\"}\r\n",
+        )
+        .expect("script");
+        let r = resolved_with(
+            vec![
+                script.display().to_string(),
+                "--print".into(),
+                "{prompt}".into(),
+            ],
+            Duration::from_secs(20),
+        );
+        let prompt = image_prompt("Where is Save?", "C:\\x\\screen.jpg", (10, 10), &[]);
+        let reply = ask(&r, &|_| prompt.clone(), None, &|| Ok(()));
+        let args = std::fs::read_to_string(dir.join("args.txt")).unwrap_or_default();
+        let stdin = std::fs::read_to_string(dir.join("stdin.txt")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let reply = reply.expect("a batch program gets the prompt");
+        assert_eq!(reply.json.expect("json")["answer"], "ok");
+        assert!(args.starts_with("--print "), "{args}");
+        assert!(args.contains("standard input"), "{args}");
+        assert!(stdin.contains("Question: Where is Save?"), "{stdin}");
+        assert!(stdin.lines().count() > 3, "line breaks kept: {stdin}");
+    }
+
+    /// review-a M3: a program that cannot be started is a setup problem,
+    /// not a bad tool argument, and the error names the program.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_failures_name_the_program_and_do_not_blame_arguments() {
+        let dir = script_dir("spawn");
+        let script = dir.join("fake.cmd");
+        std::fs::write(&script, "@echo off\r\n").expect("script");
+        // std refuses a NUL in any argument with InvalidInput.
+        let r = resolved_with(
+            vec![script.display().to_string(), "a\0b".into()],
+            Duration::from_secs(20),
+        );
+        let err = ask(&r, &|_| String::new(), None, &|| Ok(())).expect_err("spawn");
+        let _ = std::fs::remove_dir_all(&dir);
+        let Error::Io(io) = &err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            !matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+            ),
+            "maps to invalid_argument: {err}"
+        );
+        assert!(err.to_string().contains("fake.cmd"), "{err}");
+        assert!(
+            err.to_string().contains("'fake'"),
+            "names the profile: {err}"
+        );
+    }
+
+    /// review-a L3: a malformed outer object must not make a nested object the answer.
+    #[test]
+    fn malformed_outer_object_hides_nested_objects() {
+        let text =
+            r#"{"found": false, "answer": "no Export button", "nearest": {"x": 40, "y": 12},}"#;
+        assert!(
+            last_json_object(text).is_none(),
+            "{:?}",
+            last_json_object(text)
+        );
+        let text = r#"{"answer": "x", "pos": {"x": 1}, "bad": [}"#;
+        assert!(last_json_object(text).is_none());
+        let fenced =
+            "noise {not json} and \"quotes\" ```json\n{\"found\":true,\"s\":\"}{\\\"\"}\n```";
+        assert_eq!(last_json_object(fenced).expect("valid one")["found"], true);
+        // Unclosed: a truncated outer object yields nothing, not its inner point.
+        let cut = r#"{"found": false, "nearest": {"x": 40, "y": 12}"#;
+        assert!(last_json_object(cut).is_none());
+    }
+
+    /// review-a L4: after a timeout or cancellation the per-call folder,
+    /// screenshot included, is gone when `ask` returns.
+    #[cfg(windows)]
+    #[test]
+    fn work_dir_is_removed_after_timeout_and_cancel() {
+        let slow = vec![
+            "cmd".into(),
+            "/d".into(),
+            "/c".into(),
+            "ping -n 30 127.0.0.1 >nul".into(),
+        ];
+        let seen = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        let prompt_for = |path: Option<&str>| {
+            if let Some(path) = path.and_then(|p| Path::new(p).parent()) {
+                seen.lock().expect("lock").push(path.to_path_buf());
+            }
+            String::new()
+        };
+        let r = resolved_with(slow.clone(), Duration::from_millis(500));
+        let err = ask(&r, &prompt_for, Some((b"secret-pixels", "jpg")), &|| Ok(()));
+        assert!(err.is_err());
+        let r = resolved_with(slow, Duration::from_secs(30));
+        let started = Instant::now();
+        let stop = || {
+            if started.elapsed() > Duration::from_millis(500) {
+                Err(Error::Stopped)
+            } else {
+                Ok(())
+            }
+        };
+        let err = ask(&r, &prompt_for, Some((b"secret-pixels", "jpg")), &stop);
+        assert!(matches!(err, Err(Error::Stopped)));
+        let seen = seen.into_inner().expect("lock");
+        assert_eq!(seen.len(), 2);
+        for dir in &seen {
+            assert!(!dir.exists(), "work dir survived: {}", dir.display());
+        }
+    }
+
+    /// review-a L5: keys this version does not know survive a rewrite.
+    #[test]
+    fn unknown_vision_keys_survive_a_rewrite() {
+        let v: VisionConfig = serde_json::from_value(
+            json!({"default":"a","profiles":{},"note":"keep me","defualt":"b"}),
+        )
+        .expect("parse");
+        let back = serde_json::to_value(&v).expect("ser");
+        assert_eq!(back["note"], "keep me", "lost: {back}");
+        assert_eq!(back["defualt"], "b", "lost: {back}");
+    }
+
+    /// review-a L6: the answer is parsed from the end of a long stdout, and
+    /// the pipe is drained to the end so the child never sees a broken pipe.
+    #[cfg(windows)]
+    #[test]
+    fn answer_after_long_stdout_is_found() {
+        let dir = script_dir("big");
+        let script = dir.join("big.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nfor /L %%i in (1,1,4000) do @echo progress line %%i xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\necho {\"found\":true,\"answer\":\"ok\"}\r\necho done> \"%~dp0finished.txt\"\r\n",
+        )
+        .expect("script");
+        let r = resolved_with(vec![script.display().to_string()], Duration::from_secs(60));
+        let reply = ask(&r, &|_| String::new(), None, &|| Ok(()));
+        let finished = dir.join("finished.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let reply = reply.expect("ask");
+        assert!(finished, "the script ran to its end");
+        assert_eq!(reply.json.expect("final JSON kept")["answer"], "ok");
+        assert!(reply.text.ends_with("{\"found\":true,\"answer\":\"ok\"}"));
+    }
+
+    /// Run by `delegate_job_marks_the_tree_without_the_environment` as a
+    /// fake delegate whose environment lost AUTOGUI_VISION_CHILD; run on its
+    /// own it only reports (this test process is never in a delegate job).
+    #[test]
+    fn delegate_job_probe() {
+        let report = json!({
+            "env": std::env::var_os(CHILD_ENV).is_some(),
+            "inside_delegate": inside_delegate(),
+        });
+        println!("{report}");
+    }
+
+    /// live B3: codex starts its plugin MCP servers with a stripped
+    /// environment; the delegate job still marks them as inside the tree.
+    #[cfg(windows)]
+    #[test]
+    fn delegate_job_marks_the_tree_without_the_environment() {
+        assert!(
+            !job::current_process_in_delegate_job(),
+            "the calling server is not in a delegate job"
+        );
+        let dir = script_dir("probe");
+        let script = dir.join("strip-env.cmd");
+        let exe = std::env::current_exe().expect("test exe");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\nset {CHILD_ENV}=\r\n\"{}\" --exact vision::tests::delegate_job_probe --nocapture --test-threads=1\r\n",
+                exe.display()
+            ),
+        )
+        .expect("script");
+        let r = resolved_with(vec![script.display().to_string()], Duration::from_secs(60));
+        let reply = ask(&r, &|_| String::new(), None, &|| Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reply = reply.expect("probe ran");
+        let json = reply.json.unwrap_or_else(|| panic!("{}", reply.text));
+        assert_eq!(json["env"], false, "the variable was stripped");
+        assert_eq!(json["inside_delegate"], true, "{}", reply.text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_jobs_take_separate_slots() {
+        let (a, sa) = job::Job::named().expect("named");
+        let (_b, sb) = job::Job::named().expect("named");
+        assert_ne!(sa, sb, "a live slot name is never reused");
+        drop(a);
+        // A freed name can be taken again; a held one cannot.
+        let (_c, sc) = job::Job::named().expect("named");
+        assert_ne!(sc, sb);
+    }
+
+    #[test]
+    fn batch_programs_get_the_prompt_on_stdin() {
+        let p = preset("agy", None, None).expect("agy");
+        let v = vars(None, None, None);
+        let (args, stdin) = command_line(&p, &v, false).expect("exe");
+        assert!(!stdin && args.contains(&"P".to_owned()));
+        let (args, stdin) = command_line(&p, &v, true).expect("batch");
+        assert!(stdin, "full prompt on stdin");
+        assert!(!args.contains(&"P".to_owned()));
+        assert!(args.iter().any(|a| a.contains("standard input")
+            && a.contains("D\\prompt.txt")
+            && !a.contains('\n')));
+        let file = Profile {
+            command: vec![
+                "x.cmd".into(),
+                "--prompt-file".into(),
+                "{prompt_file}".into(),
+            ],
+            ..Profile::default()
+        };
+        let (args, stdin) = command_line(&file, &v, true).expect("file");
+        assert_eq!(args, ["x.cmd", "--prompt-file", "D\\prompt.txt"]);
+        assert!(!stdin, "{{prompt_file}} replaces stdin");
+        let codex = preset("codex", None, None).expect("codex");
+        assert!(
+            command_line(&codex, &v, true).expect("codex").1,
+            "stdin as before"
+        );
+    }
+
+    #[test]
+    fn spawn_error_kinds() {
+        use std::io::ErrorKind;
+        for (kind, mapped) in [
+            (ErrorKind::InvalidInput, ErrorKind::Other),
+            (ErrorKind::InvalidData, ErrorKind::Other),
+            (ErrorKind::NotFound, ErrorKind::NotFound),
+            (ErrorKind::PermissionDenied, ErrorKind::PermissionDenied),
+        ] {
+            let err = spawn_error("p", Path::new("C:\\t\\x.cmd"), &kind.into());
+            assert!(
+                matches!(&err, Error::Io(e) if e.kind() == mapped),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("C:\\t\\x.cmd"));
+        }
+    }
+
+    #[test]
+    fn read_tail_keeps_the_end_and_reads_everything() {
+        let mut data = vec![b'x'; 300 * 1024];
+        data.extend_from_slice(b"{\"found\":true}");
+        let mut cursor = std::io::Cursor::new(data);
+        let tail = read_tail(&mut cursor, MAX_ANSWER_BYTES);
+        assert_eq!(tail.len(), MAX_ANSWER_BYTES);
+        assert!(tail.ends_with(b"{\"found\":true}"));
+        assert_eq!(cursor.position(), 300 * 1024 + 14, "drained to the end");
+        let long = format!("{}end", "x".repeat(MAX_ANSWER_CHARS));
+        let clipped = clip(&long);
+        assert!(clipped.starts_with('…') && clipped.ends_with("end"));
+    }
+
+    #[test]
+    fn likely_mistyped_keys_are_reported() {
+        let v: VisionConfig = serde_json::from_value(json!({
+            "defualt": "a", "Profile": {}, "model": "m", "note": "mine", "profiles": {}
+        }))
+        .expect("parse");
+        let warnings = key_warnings(&v);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("\"defualt\"") && w.contains("\"default\""))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("\"Profile\"") && w.contains("\"profiles\""))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("\"model\"") && w.contains("inside a profile"))
+        );
+        assert!(key_warnings(&config()).is_empty());
+    }
+
+    #[test]
+    fn presets_turn_off_plugins_and_mcp_servers() {
+        let codex = preset("codex", None, None).expect("codex");
+        for feature in [
+            "plugins",
+            "remote_plugin",
+            "apps",
+            "computer_use",
+            "browser_use",
+        ] {
+            assert!(
+                codex
+                    .command
+                    .windows(2)
+                    .any(|w| w == ["--disable", feature]),
+                "{feature}"
+            );
+        }
+        let claude = preset("claude", None, None).expect("claude");
+        for flag in ["--safe-mode", "--strict-mcp-config", "--no-chrome"] {
+            assert!(claude.command.contains(&flag.to_owned()), "{flag}");
+        }
+        assert!(claude.command.windows(2).any(|w| w == ["--tools", "Read"]));
+    }
+
+    /// live: answers came back in another language than the question.
+    #[test]
+    fn prompts_ask_for_the_question_language() {
+        let p = image_prompt("儲存按鈕在哪裡？", "s.jpg", (10, 10), &[]);
+        assert!(p.contains("same language as the question"), "{p}");
+        let c = choice_prompt("Gmail 視窗", &["Mail".into()]);
+        assert!(c.contains("same language as the agent's request"), "{c}");
     }
 }
