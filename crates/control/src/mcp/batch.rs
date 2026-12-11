@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 const MAX_STEPS: usize = 8;
-const FORBIDDEN: &[&str] = &["run", "app_launch", "screensaver"];
+const FORBIDDEN: &[&str] = &["run", "app_launch", "screensaver", "vision_ask"];
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
@@ -55,7 +55,7 @@ fn parse(args: Value) -> Result<Batch> {
     for step in a.steps {
         if FORBIDDEN.contains(&step.tool.as_str()) {
             return Err(Error::InvalidArgument(
-                "run cannot contain run, app_launch or screensaver",
+                "run cannot contain run, app_launch, screensaver or vision_ask",
             ));
         }
         if !NAMES.contains(&step.tool.as_str()) {

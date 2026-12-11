@@ -120,7 +120,7 @@ cargo build --release --workspace --all-features --locked
 
 `autogui-control mcp` 以換行分隔的 JSON-RPC 透過 stdin/stdout 溝通，沒有 TCP 連接埠。支援協定版本 2024-11-05、2025-03-26、2025-06-18 與 2025-11-25。
 
-- **27 個工具**，涵蓋無人值守就緒檢查（`session_status`）、顯示器與視窗列舉與等待（`displays_list`、`windows_list`、`window_wait`）、指定顯示器截圖（`display_capture`、`window_to_display`）、Win32 控制（`window_control`）、啟動程式（`app_launch`）、**UI Automation 樹與元素操作**（`ui_snapshot`、`ui_click`、`ui_set_value`、`ui_wait`）、截圖與找圖（`capture`、`locate`、`click_image`）、畫面變化等待（`wait_change`）、座標操作（`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll`、`cursor_position`）、文字與快捷鍵（`type_text`、`paste_text`、`hotkey`）、批次步驟（`run`，1–8 步）及螢幕保護程式（`screensaver`）。
+- **29 個工具**，涵蓋無人值守就緒檢查（`session_status`）、顯示器與視窗列舉與等待（`displays_list`、`windows_list`、`window_wait`）、**自動選擇並切換 App 視窗**（`window_find`）、**交給你自己設定的視覺模型辨識畫面**（`vision_ask`，見 [自動切換視窗與視覺委派模型](docs/vision.md)）、指定顯示器截圖（`display_capture`、`window_to_display`）、Win32 控制（`window_control`）、啟動程式（`app_launch`）、**UI Automation 樹與元素操作**（`ui_snapshot`、`ui_click`、`ui_set_value`、`ui_wait`）、截圖與找圖（`capture`、`locate`、`click_image`）、畫面變化等待（`wait_change`）、座標操作（`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll`、`cursor_position`）、文字與快捷鍵（`type_text`、`paste_text`、`hotkey`）、批次步驟（`run`，1–8 步）及螢幕保護程式（`screensaver`）。
 - **緊急停止**：按 **Ctrl+Alt+F12** 後，此 MCP 連線拒絕所有輸入工具（錯誤碼 `stopped`）直到重新啟動；觀察類工具照常。以 `GetAsyncKeyState` 輪詢三個按鍵，不安裝鍵盤 hook，也不記錄按鍵。它補充、不取代主螢幕角落 fail-safe。
 - **操作提示視窗**：Agent 透過 MCP 操作時，主螢幕上方中央會出現半透明藍色小視窗「**Computer use! Don't move!**」，下方提示 Ctrl+Alt+F12 可緊急停止。它不搶焦點、滑鼠可直接穿透點擊、不會出現在截圖中，也不在 `windows_list` 內；最後一次工具呼叫 15 秒後自動隱藏，緊急停止或連線結束時立即隱藏。
 - **動作紀錄**（預設開啟）：每次 MCP 工具呼叫與 CLI 命令寫入 `%LOCALAPPDATA%\AutoGui\logs\actions-YYYY-MM-DD.jsonl`（一行一筆 JSON，本機時間）。輸入或貼上的文字只記字數（`"[N chars]"`），保留 30 天，從不上傳。見下方〈操作提示與動作紀錄〉。

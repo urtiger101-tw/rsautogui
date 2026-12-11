@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`window_find`** (SPEC §23.1): finds the right window of an app and switches to it, choosing on its own when several match. Examples: two Chrome windows, or Blender's main window next to its Preferences. `app` takes friendly names (chrome, edge, firefox, browser, blender, vscode, notepad, explorer, terminal, word, excel, unity, godot, …) or an exe base name, and falls back to a title substring when no process matches.
+  - **Scoring:** the hint in the title or in a browser tab, the foreground window, z-order recency and the main window over owned, tool, cloaked or tiny windows. Minimized windows are measured at their restored size.
+  - **Tabs and activation:** browser tab names are read through UI Automation only when no title holds the hint. The best window is activated, and a matching background tab is selected through UIA without moving the mouse.
+  - **Result:** `reasons`, `ambiguous` and up to 10 ranked candidates come back with fresh targets. `ask_model:true` lets the user's vision delegate settle a close call from the text list; no screenshot is sent.
+- **Vision delegate** (SPEC §23.2): `vision_ask {target|display, question}` captures a window, with Set-of-Mark boxes by default, as JPEG. It hands the image to a separate model that the user configured and returns only text, so the calling agent saves image tokens. The answer is `{found, answer, mark, element, x, y, confidence}` plus a fresh `capture_id` for `click_at`.
+  - **Configuration:** no model is built in. Profiles in `settings.json` run the user's own CLI on the user's own plan: `codex exec` for ChatGPT plans, `claude -p` for Claude plans, `agy --print` for Google plans. Each profile sets the model and effort; `AUTOGUI_VISION_PROFILE`, `AUTOGUI_VISION_MODEL` and `AUTOGUI_VISION_EFFORT` override them per host. A tool call may pick a profile and `effort`, but never a command.
+  - **Safety:** the delegate runs in a kill-on-close job object, with a timeout and with cancellation and emergency-stop polling. It gets `AUTOGUI_VISION_CHILD=1`, so an autogui MCP server started under it refuses input. The presets also keep the CLI's own MCP servers out: Codex with `--ignore-user-config --sandbox read-only`, Claude with `--strict-mcp-config --allowedTools Read`.
+- CLI `autogui-control vision [list] | preset <codex|claude|agy> [--name N] [--model M] [--effort E] [--timeout S] [--default] | default <name> | remove <name> | test [name] [--image F] [--question Q]`.
+
+### Fixed
+
+- `autogui-control settings ...` rewrote `settings.json` with only `overlay` and `action_log`, dropping any other key. It now merges and keeps the other keys, such as `vision`, and it refuses to overwrite a file that is not a JSON object.
+
 ## 0.5.1 — 2026-12-11
 
 ### Fixed

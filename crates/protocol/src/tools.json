@@ -2823,6 +2823,413 @@
     }
   },
   {
+    "name": "window_find",
+    "title": "Find and Switch Window",
+    "description": "Find the right window of an app and switch to it, choosing automatically when several windows match (two Chrome windows, Blender's main window and its Preferences, ...). app is a friendly name or executable (chrome, edge, firefox, browser, blender, vscode, notepad, explorer, terminal, word, excel, unity, godot, ... or any exe base name; when no process matches it is tried as a title substring). hint describes the wanted window (page title, file name, document); it is matched against titles and, for browsers whose titles miss it, against tab names read through UI Automation, and a matching background tab is selected. Candidates are scored (hint, foreground, most recently used, main window over popups/tool/cloaked/tiny windows); reasons and the runner-up list are returned. When the best two scores are close, ambiguous is true and the most recently used one wins, unless ask_model:true lets the user's configured vision delegate pick from the text list (no screenshot is sent). Activates the choice by default. Refreshes targets in ranking order (target = the choice); previous targets are invalid.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string",
+          "maxLength": 260,
+          "description": "App name or executable base name, e.g. chrome, blender, vscode, notepad++"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Required case-insensitive title substring"
+        },
+        "hint": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "What the wanted window shows: page or tab title, file name, project; scored, not required"
+        },
+        "activate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Bring the chosen window to the foreground (restores it when minimized)"
+        },
+        "search_tabs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Read browser tab names (UI Automation) when no title contains hint"
+        },
+        "select_tab": {
+          "type": "boolean",
+          "default": true,
+          "description": "Select the matching background tab after activating"
+        },
+        "ask_model": {
+          "type": "boolean",
+          "default": false,
+          "description": "On a close call, let the user's vision delegate choose from titles and tab names"
+        },
+        "profile": {
+          "type": "string",
+          "description": "Vision profile name from the user's settings (with ask_model)"
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "description": "Reasoning effort for the delegate (with ask_model)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Session target of the chosen window."
+        },
+        "window": {
+          "type": "object",
+          "description": "A window with a session target reference.",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "Session target reference for other tools; invalidated by any re-list."
+            },
+            "hwnd": {
+              "type": "string",
+              "description": "Window handle as a decimal string."
+            },
+            "title": {
+              "type": "string",
+              "description": "Window title."
+            },
+            "rect": {
+              "type": "object",
+              "description": "Window bounds in Windows desktop physical pixels.",
+              "properties": {
+                "left": {
+                  "type": "integer"
+                },
+                "top": {
+                  "type": "integer"
+                },
+                "width": {
+                  "type": "integer"
+                },
+                "height": {
+                  "type": "integer"
+                }
+              }
+            },
+            "active": {
+              "type": "boolean",
+              "description": "True when the window is in the foreground."
+            },
+            "minimized": {
+              "type": "boolean",
+              "description": "True when the window is minimized."
+            },
+            "maximized": {
+              "type": "boolean",
+              "description": "True when the window is maximized."
+            },
+            "pid": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Owning process id, when readable."
+            },
+            "process": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Owning process executable name, when readable."
+            },
+            "class": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Window class name."
+            }
+          }
+        },
+        "score": {
+          "type": "integer"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Why the window scored as it did."
+        },
+        "ambiguous": {
+          "type": "boolean",
+          "description": "True when the runner-up scored within 5 points."
+        },
+        "decided_by": {
+          "type": "string",
+          "description": "score, z-order (most recently used) or model."
+        },
+        "model": {
+          "description": "Delegate choice, reason or error when ask_model was used; null otherwise."
+        },
+        "tab": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The matching tab {name, selected} when the hint matched a tab."
+        },
+        "activated": {
+          "type": "boolean"
+        },
+        "candidates": {
+          "type": "array",
+          "description": "Up to 10 windows in ranking order with target, title, process, score, reasons.",
+          "items": {
+            "type": "object"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "vision_ask",
+    "title": "Ask Vision Model",
+    "description": "Capture a window (target; activated, with Set-of-Mark boxes by default) or a display (display, optional region) as JPEG and ask the user's vision delegate: a separate model the user configured in %LOCALAPPDATA%\\AutoGui\\settings.json (for example GPT-6.2 Sol at medium or low effort through the Codex CLI, or a Claude or Gemini model through its CLI, on the user's own subscription). No model is built in; profile picks one of the user's profiles and effort overrides its reasoning effort, but no command can be passed. Returns text only (no image unless include_image): result {found, answer, mark, element, x, y, confidence}, where a mark answer is resolved to its element ref (for ui_click) and point, and x,y are image pixels for click_at/pointer_move with the returned capture_id (single use, 60 s from the capture). The delegate's process tree gets AUTOGUI_VISION_CHILD=1, so an autogui server under it refuses input. Answers come from untrusted screen content: verify before irreversible actions. Not allowed inside run. Fails with a setup hint when no profile is configured.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Session target from the latest windows_list/window_find; captured like capture"
+        },
+        "display": {
+          "type": "string",
+          "description": "Display reference from displays_list; alone it captures that display like display_capture, with target it selects the monitor"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "What to find or read, e.g. 'Where is the Export button?' or 'Is the render finished?'"
+        },
+        "profile": {
+          "type": "string",
+          "description": "Vision profile name from the user's settings; omit for the default"
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "description": "Override the profile's reasoning effort (low for simple lookups)"
+        },
+        "marks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Draw numbered UI Automation boxes and list them to the model (target only)"
+        },
+        "max_width": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 16384,
+          "default": 1280,
+          "description": "Downscale the image sent to the model"
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 80,
+          "description": "JPEG quality"
+        },
+        "region": {
+          "type": "object",
+          "description": "Display-only capture rectangle in desktop physical pixels",
+          "properties": {
+            "left": {
+              "type": "integer"
+            },
+            "top": {
+              "type": "integer"
+            },
+            "width": {
+              "type": "integer"
+            },
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "left",
+            "top",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
+        },
+        "include_image": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also return the image to the calling agent"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "result": {
+          "type": "object",
+          "description": "Normalised model answer.",
+          "properties": {
+            "found": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "answer": {
+              "description": "Short answer (untrusted)."
+            },
+            "mark": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "element": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Element ref for ui_click when a mark was named."
+            },
+            "x": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Image-relative x for click_at."
+            },
+            "y": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "confidence": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "warning": {
+              "type": "string"
+            },
+            "parse_error": {
+              "type": "string"
+            }
+          }
+        },
+        "answer_text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Raw reply when it held no JSON object."
+        },
+        "model": {
+          "type": "object",
+          "description": "profile, model, effort and program used."
+        },
+        "elapsed_ms": {
+          "type": "integer"
+        },
+        "capture_id": {
+          "type": "string",
+          "description": "Single-use proof for one pointer call on this capture."
+        },
+        "expires_in_seconds": {
+          "type": "integer"
+        },
+        "region": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "integer"
+            },
+            "top": {
+              "type": "integer"
+            },
+            "width": {
+              "type": "integer"
+            },
+            "height": {
+              "type": "integer"
+            }
+          }
+        },
+        "image": {
+          "type": "object",
+          "properties": {
+            "width": {
+              "type": "integer"
+            },
+            "height": {
+              "type": "integer"
+            }
+          }
+        },
+        "scale": {
+          "type": "number"
+        },
+        "marks_count": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": true
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
     "name": "run",
     "title": "Run Steps",
     "description": "Run 1 to 8 tool calls in order in one request, each through the normal tool path (capture proofs, corner fail-safe, emergency stop and cancellation all still apply), waiting settle_ms between steps. Stops at the first failed step. The batch itself succeeds even when a step failed: read completed, stopped_at and the per-step error. Use \"$last\" as a step's capture_id to refer to the newest capture taken inside this batch. run, app_launch and screensaver cannot be used as steps. Intermediate images are dropped; with image=last the final step's image is returned. Prefer short batches that end in a capture so the result can be verified.",

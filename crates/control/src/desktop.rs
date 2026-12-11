@@ -93,6 +93,25 @@ pub(crate) fn class_name(hwnd: isize) -> Option<String> {
     imp::class_name(hwnd)
 }
 
+/// Window traits used to tell an app's main window from its helpers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Traits {
+    /// Has an owner window (dialogs, popups, secondary editor windows).
+    pub owned: bool,
+    /// `WS_EX_TOOLWINDOW`.
+    pub tool: bool,
+    /// DWM-cloaked: on another virtual desktop or a suspended UWP app.
+    pub cloaked: bool,
+    /// Restored (normal-position) width and height; for a minimized
+    /// window this is its size once restored. `None` when unreadable.
+    pub normal_size: Option<(i32, i32)>,
+}
+
+/// Reads [`Traits`]; unreadable values are `false`.
+pub(crate) fn traits(hwnd: isize) -> Traits {
+    imp::traits(hwnd)
+}
+
 /// Visible windows matching the filter. Windows that vanish mid-scan are skipped.
 pub(crate) fn list(gui: &mut AutoGui, f: &WindowFilter) -> Result<Vec<Window>> {
     let base = match f.title.as_deref().filter(|t| !t.is_empty()) {
@@ -259,10 +278,14 @@ pub(crate) fn launch_with(l: &Launch, allowed: bool) -> Result<u32> {
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowPlacement,
+        GetWindowThreadProcessId, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    };
 
     /// ERROR_INSUFFICIENT_BUFFER, defined locally to avoid a feature dependency.
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -307,6 +330,38 @@ mod imp {
         let n = unsafe { GetClassNameW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
         (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
     }
+
+    pub(super) fn traits(hwnd: isize) -> super::Traits {
+        let hwnd = hwnd as HWND;
+        // SAFETY: GetWindow takes the HWND by value; invalid handles yield null.
+        let owned = !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null();
+        // SAFETY: GetWindowLongW takes the HWND by value; invalid handles yield 0.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        let mut cloaked = 0u32;
+        // SAFETY: `cloaked` is a valid 4-byte out buffer, as DWMWA_CLOAKED requires.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        // SAFETY: zeroed is a valid WINDOWPLACEMENT; `length` is set as required.
+        let mut placement: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        // SAFETY: `placement` is a live, correctly sized out buffer.
+        let normal_size = (unsafe { GetWindowPlacement(hwnd, &mut placement) } != 0).then(|| {
+            let r = placement.rcNormalPosition;
+            (r.right - r.left, r.bottom - r.top)
+        });
+        super::Traits {
+            owned,
+            tool: style & WS_EX_TOOLWINDOW != 0,
+            cloaked: hr >= 0 && cloaked != 0,
+            normal_size,
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -316,6 +371,9 @@ mod imp {
     }
     pub(super) fn class_name(_: isize) -> Option<String> {
         None
+    }
+    pub(super) fn traits(_: isize) -> super::Traits {
+        super::Traits::default()
     }
 }
 

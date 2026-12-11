@@ -255,6 +255,9 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
     if args[0] == "settings" {
         return crate::commands::settings::run(&args[1..], json_output());
     }
+    if args[0] == "vision" {
+        return crate::commands::vision::run(&args[1..], json_output());
+    }
     // Diagnostics must work even when the input backend cannot start.
     if args[0] == "session" {
         let mut rest = args[1..].to_vec();

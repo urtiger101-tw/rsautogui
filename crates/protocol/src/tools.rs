@@ -1,4 +1,4 @@
-//! The 27 MCP tool names and their embedded JSON schema catalogue.
+//! The 29 MCP tool names and their embedded JSON schema catalogue.
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -30,6 +30,8 @@ pub const NAMES: &[&str] = &[
     "wait_change",
     "drag_path",
     "paste_text",
+    "window_find",
+    "vision_ask",
     "run",
 ];
 
@@ -76,7 +78,7 @@ mod tests {
         let tools = definitions().as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(names, NAMES);
-        assert_eq!(names.len(), 27);
+        assert_eq!(names.len(), 29);
         for tool in tools {
             assert!(tool["description"].is_string(), "{tool}");
             assert!(
