@@ -247,8 +247,9 @@ pub(crate) fn validate(l: &Launch) -> Result<()> {
 }
 
 /// True for plain `X:\...` paths, the drive root included. Rejects UNC
-/// shares, `\\?\` / `\\.\` device namespaces and NTFS alternate data streams
-/// (`file.txt:x.exe`). Purely textual: it never touches the file system.
+/// shares, `\\?\` / `\\.\` device namespaces, NTFS alternate data streams
+/// (`file.txt:x.exe`) and reserved device names in any segment
+/// (`C:\x\CON.png`). Purely textual: it never touches the file system.
 pub(crate) fn local_drive_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3
@@ -256,6 +257,37 @@ pub(crate) fn local_drive_path(path: &str) -> bool {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
         && !path[2..].contains(':')
+        && !path[3..].split(['\\', '/']).any(reserved_device_name)
+}
+
+/// Whether Windows maps a path segment to a device: its stem (the part
+/// before the first dot, trailing spaces and dots ignored, any case) is
+/// CON, PRN, AUX, NUL, CONIN$, CONOUT$, or COM/LPT followed by one digit
+/// 0-9 or a superscript ¹²³.
+fn reserved_device_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(rest) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '¹' | '²' | '³'), None)
+    )
 }
 
 pub(crate) fn launch_allowed() -> bool {
@@ -628,6 +660,53 @@ mod tests {
         assert!(matches!(err, Error::PermissionDenied(m) if m.contains("AUTOGUI_ALLOW_LAUNCH")));
     }
 
+    #[test]
+    fn local_drive_path_is_textual_and_refuses_remote_and_device_paths() {
+        for p in [
+            r"C:\",
+            r"C:\Windows\notepad.exe",
+            "d:/tools/app.EXE",
+            r"C:\x\CONSOLE.png",
+            r"C:\x\icon.con.png",
+            r"C:\x\COM10.png",
+            r"C:\x\LPT.png",
+            r"C:\x\comx.png",
+            r"C:\x\NULL\a.png",
+            r"C:\x\CONIN.png",
+        ] {
+            assert!(local_drive_path(p), "{p}");
+        }
+        for p in [
+            r"\\attacker.invalid\share\ok.png",
+            r"\\?\UNC\attacker.invalid\share\ok.png",
+            "//attacker.invalid/share/ok.png",
+            r"\\.\NUL",
+            r"\\?\C:\Windows",
+            r"C:\Windows\win.ini:stream.png",
+            r"\Windows\x.png",
+            "ok.png",
+            "C:",
+            r"C:x.png",
+            r"C:\x\CON.png",
+            r"C:\x\con",
+            r"C:\x\Nul.txt",
+            r"C:\x\nul.tar.gz",
+            r"C:\x\AUX  .png",
+            r"C:\x\prn. .png",
+            r"C:\x\COM1.png",
+            r"C:\x\com0",
+            r"C:\x\LPT9.png",
+            r"C:\x\COM¹.png",
+            r"C:\x\lpt³",
+            r"C:\x\CONIN$.png",
+            r"C:\x\conout$",
+            r"C:\CON\x.png",
+            "C:/x/nul/y.png",
+        ] {
+            assert!(!local_drive_path(p), "{p}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn launch_cwd_must_be_a_local_drive_path() {
@@ -636,14 +715,9 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        for cwd in [
-            r"\\.\C:\Windows",
-            r"\\?\C:\Windows",
-            r"\\attacker.invalid\share",
-            r"\\?\UNC\attacker.invalid\share",
-            "//attacker.invalid/share",
-            r"C:\Windows:stream",
-        ] {
+        // Local device namespaces only: a regression must never reach the
+        // network (UNC cases are tested on local_drive_path itself).
+        for cwd in [r"\\.\C:\Windows", r"\\?\C:\Windows", r"C:\Windows:stream"] {
             let mut launch = l(&exe);
             launch.cwd = Some(cwd.into());
             assert!(

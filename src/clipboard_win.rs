@@ -108,8 +108,8 @@ pub(crate) fn get_text() -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Registered formats that keep a write out of Windows clipboard history,
-/// cloud clipboard sync and clipboard monitors, with the DWORD stored for
+/// Registered formats that Windows documents for keeping a write out of
+/// clipboard history and cloud clipboard sync, with the DWORD stored for
 /// each (the first accepts any data). Text pasted by automation may be a
 /// secret, so it must not outlive the paste.
 pub(crate) const PRIVATE_FORMATS: [(&str, u32); 3] = [

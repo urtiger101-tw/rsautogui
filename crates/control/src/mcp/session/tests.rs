@@ -467,14 +467,9 @@ fn locate_refuses_non_local_template_paths_before_file_access() {
         return;
     }
     for name in ["locate", "click_image"] {
-        for template in [
-            r"\\.\NUL",
-            r"\\?\C:\Windows\win.ini",
-            r"\\attacker.invalid\share\ok.png",
-            r"\\?\UNC\attacker.invalid\share\ok.png",
-            "//attacker.invalid/share/ok.png",
-            r"C:\Windows\win.ini:stream.png",
-        ] {
+        // Device and relative paths only, so a regression can never reach
+        // the network; UNC forms are tested on desktop::local_drive_path.
+        for template in [r"\\.\NUL", r"\\?\C:\Windows\win.ini", "ok.png", r"x\ok.png"] {
             let mut s = session();
             let result = s.call(
                 name,
@@ -542,6 +537,10 @@ fn delegate_allows_only_observing_calls() {
             json!({"app":"chrome","hint":"x","activate":false,"select_tab":false,"search_tabs":true,"ask_model":false}),
         ),
         (
+            "window_find",
+            json!({"app":"blender","activate":false,"wait":5,"dismiss_startup":false}),
+        ),
+        (
             "run",
             json!({"steps":[{"tool":"windows_list"},
                 {"tool":"window_control","arguments":{"target":"w1-0","action":"inspect"}},
@@ -583,6 +582,10 @@ fn delegate_allows_only_observing_calls() {
         (
             "window_find",
             json!({"app":"chrome","activate":false,"ask_model":true}),
+        ),
+        (
+            "window_find",
+            json!({"app":"blender","activate":false,"dismiss_startup":true}),
         ),
         (
             "run",

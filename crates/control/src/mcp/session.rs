@@ -116,7 +116,8 @@ const DELEGATE_REFUSED: &str = "autogui runs inside a vision delegate (AUTOGUI_V
 /// Whether a call may run inside a vision delegate (SPEC §23.2): the
 /// read-only tools above, `screensaver status`, and calls that only observe
 /// because of their arguments: `window_control` `inspect`, `window_find`
-/// with `activate:false` (so no tab is selected) and without `ask_model`,
+/// with `activate:false` (so no tab is selected and no startup screen is
+/// closed) and without `ask_model`,
 /// and a `run` whose steps all pass this test. `capture` stays refused: it
 /// activates its target window.
 fn delegate_allowed(name: &str, args: &Value) -> bool {
@@ -129,6 +130,7 @@ fn delegate_allowed(name: &str, args: &Value) -> bool {
                 arg("activate") == Some(&Value::Bool(false))
                     && arg("select_tab").is_none_or(|v| v == &Value::Bool(false))
                     && arg("ask_model").is_none_or(|v| v == &Value::Bool(false))
+                    && arg("dismiss_startup").is_none_or(|v| v == &Value::Bool(false))
             }
             "run" => super::batch::all_steps(args, &delegate_allowed),
             _ => false,
