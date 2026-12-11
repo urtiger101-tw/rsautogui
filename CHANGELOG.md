@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.7.0 — 2026-12-11
+
+This release closes a privacy gap found in live testing: a full-screen Remote Desktop window covered the target, and `vision_ask` sent that window's pixels to the model. Several tools now refuse in situations they used to allow; see **Changed**.
+
+### Security
+
+- **`capture`, `vision_ask` and the CLI `capture` refuse a target that another window covers**, instead of returning the covering window's pixels. AutoGui walks the windows in front of the target in z-order and refuses any visible, uncloaked window whose frame overlaps the region. This includes click-through overlays, unless they are fully transparent, and windows of the same app. A 7×7 hit-test grid runs as a second check, both before and after the pixels are read. Excluded from the check: the target's own owned windows, its menus, combo-box lists and tooltips, windows hidden from capture, and overlaps smaller than 4×4 px. `display_capture` is a deliberate screen capture and is unchanged. The refusal is `permission_denied`, not retryable, with a hint.
+- **Pointer input is refused where another window covers the target.** `click_at`, `pointer_move`, `drag`, `scroll` and every `drag_path` waypoint are checked when the input is sent, and so is the point `click_image` and the CLI `click` are about to click.
+- Window captures, and the proofs taken from them, use the visible frame (DWM extended frame bounds), so they no longer include a strip of the windows behind the target's invisible borders. Template search in a window is limited to that frame too.
+- An autogui server started anywhere under a vision delegate refuses input even when the delegate's CLI strips `AUTOGUI_VISION_CHILD` from its environment: each delegate runs in a named job object that the server detects. If no job name is free, the delegate does not start.
+- The vision presets turn off the model CLI's own plugins, MCP servers and browser or computer-use features. Codex gets `--disable plugins --disable remote_plugin --disable apps --disable computer_use --disable browser_use --disable browser_use_external --disable in_app_browser`; Claude gets `--safe-mode --no-chrome --tools Read --disable-slash-commands`. Profiles saved by 0.6.x keep their old command. `vision list`, `vision test` and `vision_ask` warn about such a profile and print the `vision preset …` command that upgrades it.
+- Inside a vision delegate, the CLI refuses commands that send input, change windows, launch apps or change settings (exit code 5). `screensaver resume` is refused there too. The delegate's MCP server now also allows observe-only calls: `window_control inspect`, `window_find` with `activate:false`, and `run` batches made only of read-only steps.
+- If a tool sees Ctrl+Alt+F12 before the background poller does, the whole MCP connection now stops accepting input, as documented.
+- Text placed by `paste_text`/`paste` is marked so that it stays out of Windows clipboard history and the cloud clipboard.
+- Templates for `locate` and `click_image`, and the `app_launch` working folder, must be paths on a local drive. Network (UNC), device and stream paths, and reserved device names such as `CON` or `COM1`, are refused before any file is opened.
+- The action log hides all text of a malformed `run` call, including `run` values outside the schema and unknown step tool names.
+
+### Added
+
+- `window_find` returns `hint_matched`. When a hint matches no window, the candidates are still returned, but nothing is activated, no tab is selected and no startup screen is dismissed.
+- `window_find` reads Windows 11 Notepad tabs the same way it reads browser tabs.
+- `vision_ask` reports `capture_expired:true`, with a `warning` and no `capture_id`, when the model answered after the 60 s capture proof expired.
+- Vision profiles can use a `{prompt_file}` placeholder. CLIs installed as `.cmd`/`.bat` shims (npm installs) now receive multi-line prompts, on stdin.
+- The CLI `list` and `wait` commands accept `--titled-only`, as MCP does.
+- `scripts/bench.ps1` adds a read-only MCP `display_capture` timing.
+
+### Changed
+
+- `window_find`: on a close call, the window used most recently wins among the windows with the same hint score. A larger window no longer overrides it, and a window that doesn't match the hint can no longer win over the one that does.
+- `window_find`: the agent's own terminal no longer wins just because it is in the foreground.
+- `window_find`: file extensions and common title words such as "txt" no longer give every title partial hint credit.
+- `window_find`: "largest window" compares every window by its restored size.
+- `run` rejects `window_find` with `ask_model:true`, as it already rejected `vision_ask`.
+- Vision answers come back in the language of the question. A delegate answer that looks like malformed JSON now gives no answer, and the agent gets the raw text, instead of risking a wrong point from a nested object. The answer is read from the end of long CLI output.
+- `vision preset`, `default` and `remove` keep keys of the `vision` section they don't know, and `vision list` warns about likely typos.
+- A message over 1 MiB no longer ends the MCP session. It is rejected with a JSON-RPC error, and later requests are still served.
+- Error replies carry the request's id when it is a valid string or integer. Parse, duplicate-id and busy errors can no longer arrive before the replies to earlier requests. Cancellations still reach a running call when 1024 replies are queued.
+- UI Automation errors are marked retryable. When `type_text` fails after typing started, it reports how many characters were sent, keeps the original hint, and is not marked retryable.
+- Tool errors for things that were not found no longer start with `io:`. Covered-window refusals explain how to recover.
+- The CLI: `list` and `wait` reject unknown `--` options (exit code 2) and print "no windows match" to stderr when nothing matches. Errors no longer start with `io:`, and timeouts give a recovery hint. Window actions, and the `locate` confidence value, are checked before any window lookup. The help says that exit code 5 also covers the Ctrl+Alt+F12 stop.
+- MCP tool schemas document every parameter, including `scale`, `confidence`, `exact`, `timeout`, `hotkey` key names and `window_control` geometry. The `capture` descriptions now say that jpeg is about half the bytes but slower to encode than png. `drag_path` is listed wherever capture proofs are described.
+- Help, docs and the skill show `--model <model>` instead of a fixed model name. Leaving it out uses the CLI's own default.
+
+### Performance
+
+- Exact template search returns about twice as fast (1.8 → 0.9 ms for RGB, 3.5 → 1.6 ms for grayscale, on a Full HD frame). The search used to sleep 1 ms after the worker bands had already finished.
+- Captures and template-search polls no longer wait the 25 ms input pause after each read. A 32×32 window capture drops from about 34 ms to 17 ms. Input keeps its pause.
+
+### Fixed
+
+- `wait_change` no longer uses up the latest capture proof.
+- Timed-out or cancelled vision calls no longer leave the screenshot folder in %TEMP%.
+- A vision CLI that fails to start reports the profile and program, not "invalid argument".
+- Chrome tab names no longer carry the " - Memory usage - …" hover text.
+- After `window_find` switches tabs, the result shows the window's new title.
+- `window_find` stops at once when the user cancels or presses Ctrl+Alt+F12 during a tab switch.
+- not_found messages suggest `app_launch` only when launching is allowed.
+- Building the workspace without default features (`cargo build --workspace --no-default-features`) works again: the runtime DLL no longer requires the MCP session when the `agent` feature is off. CI now builds that configuration.
+- `docs/performance.md` is refreshed for this version.
+
 ## 0.6.1 — 2026-12-11
 
 ### Added
@@ -13,10 +73,6 @@
   - Known apps (chrome, blender, vscode, … the friendly names) now match by executable only.
   - Other names fall back to a title substring only after `wait` has passed.
 - `window_find` retries activation for up to 3 s while Windows refuses the foreground. A just-started app often does this, which made the first call fail with `permission denied: SetForegroundWindow`.
-
-### Fixed
-
-- Building the workspace without default features (`cargo build --workspace --no-default-features`) works again: the runtime DLL no longer requires the MCP session when the `agent` feature is off, and CI now builds that configuration.
 
 ### Changed
 
