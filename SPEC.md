@@ -771,7 +771,7 @@ MCP：`ui_snapshot`（唯讀）、`ui_click`、`ui_set_value`、`ui_wait`（唯�
 
 - `Settings::stop_key: bool`，預設 `true`。`AutoGui::before_action` 在 `stop_key && stop::chord_down()` 時回 `Error::Stopped`。
 - `src/stop.rs`：`pub fn chord_down() -> bool`（非 Windows 恆為 false）；`pub struct StopLatch`（`arm()`、`tripped()`、`check() -> Result<()>`），30 ms 輪詢 thread 設定 `AtomicBool`。
-- MCP server 對整個連線閂鎖：觸發後所有會改變狀態的工具回 `stopped` 直到重啟；唯讀工具照常。
+- MCP server 對整個連線閂鎖：觸發後所有會改變狀態的工具回 `stopped` 直到重啟；唯讀工具照常。任何工具回傳 `Error::Stopped`（例如 `before_action` 比輪詢先看到組合鍵）也會觸發閂鎖並隱藏提示視窗。
 - `hotkey` 拒絕任何包含 ctrl+alt+f12 的組合鍵（避免注入的按鍵觸發自己）。
 - 緊急停止**補充**角落 fail-safe，從不取代它。
 
