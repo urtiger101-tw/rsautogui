@@ -246,6 +246,12 @@ impl Session {
                 ));
         if !read_only {
             latch.check()?;
+            // A vision delegate (SPEC §23) may look but never drive the desktop.
+            if crate::vision::inside_delegate() {
+                return Err(Error::PermissionDenied(
+                    "autogui runs inside a vision delegate (AUTOGUI_VISION_CHILD=1); only read-only tools are allowed",
+                ));
+            }
         }
         let guarded = || {
             latch.check()?;
@@ -298,6 +304,8 @@ impl Session {
             "wait_change" => super::change::call(self, name, args, check),
             "run" => super::batch::call(self, name, args, check),
             "paste_text" => super::paste::call(self, name, args, check),
+            "window_find" => super::find::call(self, name, args, check),
+            "vision_ask" => super::vision::call(self, name, args, check),
             _ => Err(Error::InvalidArgument("unknown tool")),
         }
     }

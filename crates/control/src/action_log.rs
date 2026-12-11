@@ -50,6 +50,7 @@ const CLI_COMMANDS: &[&str] = &[
     "display",
     "ui",
     "session",
+    "vision",
 ];
 
 fn chars(text: &str) -> Value {

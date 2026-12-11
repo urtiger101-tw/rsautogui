@@ -11,3 +11,6 @@ pub mod mcp;
 #[cfg(feature = "agent")]
 pub(crate) mod overlay;
 pub(crate) mod user_config;
+pub(crate) mod vision;
+#[cfg(feature = "agent")]
+pub(crate) mod window_pick;

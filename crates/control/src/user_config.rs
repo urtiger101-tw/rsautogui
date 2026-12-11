@@ -121,15 +121,65 @@ pub(crate) fn load_file() -> Result<UserConfig> {
     }
 }
 
-/// Writes the file through a temporary file and a rename.
+/// Writes `overlay` and `action_log` into the file, keeping every other key
+/// (the `vision` section, SPEC §23) as it is.
 pub(crate) fn save(config: &UserConfig) -> Result<PathBuf> {
+    update_file(|map| {
+        map.insert("overlay".into(), serde_json::Value::Bool(config.overlay));
+        map.insert(
+            "action_log".into(),
+            serde_json::Value::Bool(config.action_log),
+        );
+        Ok(())
+    })
+}
+
+/// Merges `existing` (the file's text, if any) with `edit`. A file that is
+/// not a JSON object is refused rather than overwritten.
+pub(crate) fn merge(
+    existing: Option<&str>,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+) -> Result<String> {
+    let mut map = match existing.map(|t| t.trim_start_matches('\u{feff}').trim()) {
+        None | Some("") => serde_json::Map::new(),
+        Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "settings.json is not a JSON object; fix or delete it first",
+                ));
+            }
+        },
+    };
+    edit(&mut map)?;
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .map_err(|e| Error::Io(e.into()))?;
+    Ok(text + "\n")
+}
+
+/// Reads the file, applies `edit` and writes it back through a temporary
+/// file and a rename.
+pub(crate) fn update_file(
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<()>,
+) -> Result<PathBuf> {
+    if cfg!(test) {
+        // Unit tests never write the user's real settings.
+        return Err(Error::InvalidArgument(
+            "unit tests do not write settings.json",
+        ));
+    }
     let path = settings_path().ok_or(Error::InvalidArgument("LOCALAPPDATA is unavailable"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(config).map_err(|e| Error::Io(e.into()))?;
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let text = merge(existing.as_deref(), edit)?;
     let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, text + "\n")?;
+    std::fs::write(&temp, text)?;
     std::fs::rename(&temp, &path)?;
     Ok(path)
 }
@@ -186,6 +236,27 @@ mod tests {
             assert_eq!(parse_switch(off), Some(false), "{off}");
         }
         assert_eq!(parse_switch(""), None);
+    }
+
+    #[test]
+    fn merge_keeps_other_keys_and_refuses_non_objects() {
+        let text = merge(
+            Some("\u{feff}{\"vision\":{\"default\":\"a\"},\"overlay\":true}"),
+            |m| {
+                m.insert("overlay".into(), serde_json::Value::Bool(false));
+                Ok(())
+            },
+        )
+        .expect("merge");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["overlay"], false);
+        assert_eq!(
+            value["vision"]["default"], "a",
+            "vision survives a settings change"
+        );
+        assert!(merge(None, |_| Ok(())).is_ok());
+        assert!(merge(Some("[1]"), |_| Ok(())).is_err());
+        assert!(merge(Some("{broken"), |_| Ok(())).is_err());
     }
 
     #[test]

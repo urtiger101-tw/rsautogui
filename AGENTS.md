@@ -15,7 +15,7 @@ Read `SPEC.md` first. Follow it over guesswork. Do not invent extra public APIs.
 - Coordinates: origin top-left of the **primary** monitor. Integers are `i32`.
 - After every public mutating call: run fail-safe check, then sleep `settings.pause`.
 - Default fail-safe **on**. Corners of the primary monitor abort with `Error::FailSafe`.
-- No network. No telemetry.
+- No network. No telemetry. The server opens no socket and holds no API key. The only exception is the opt-in vision delegate (SPEC §23): a local command line the **user** configured in settings.json, run without a shell. MCP tools may pick one of those profiles but never supply a command, and no model name is hardcoded.
 - Message boxes (`alert`/`confirm`/`prompt`) are **out of scope for v1**.
 - Multi-monitor virtual desktop coordinates are **out of scope for v1** except reading primary size.
 - Do not disable fail-safe in examples that move the mouse.
