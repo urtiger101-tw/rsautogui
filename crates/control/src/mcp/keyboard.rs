@@ -1,4 +1,5 @@
 //! Keyboard tools: `type_text` and `hotkey`.
+use super::errors::partial_input;
 use super::input::type_chunks;
 use super::session::{Session, decode, text};
 use crate::cli::active;
@@ -72,11 +73,15 @@ fn type_text(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>)
     let window = session.target(&a.target)?;
     check()?;
     window.activate()?;
+    let mut sent = 0;
     type_chunks(&a.text, |chunk| {
         check()?;
         active(&window)?;
-        session.gui()?.write(chunk, Duration::ZERO)
-    })?;
+        session.gui()?.write(chunk, Duration::ZERO)?;
+        sent += chunk.chars().count();
+        Ok(())
+    })
+    .map_err(|e| partial_input(e, sent, count))?;
     Ok(text(
         json!({"characters_sent":count,"note":"input sent; capture/inspect the app to confirm its result"}),
     ))

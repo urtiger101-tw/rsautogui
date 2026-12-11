@@ -27,6 +27,41 @@ pub(crate) fn invalid_arguments(detail: impl std::fmt::Display) -> Error {
     ))
 }
 
+/// Typed marker for input that failed after part of it was already sent
+/// (`type_text`): the source error plus how much text arrived.
+#[derive(Debug)]
+struct PartialInput {
+    source: Error,
+    sent: usize,
+    total: usize,
+}
+
+impl std::fmt::Display for PartialInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for PartialInput {}
+
+/// Wraps `source` after `sent` of `total` characters were already typed, so
+/// the report states how much arrived and forbids a blind retry.
+/// [`Error::Stopped`] is returned unchanged: the stop latch keys on it.
+pub(crate) fn partial_input(source: Error, sent: usize, total: usize) -> Error {
+    if sent == 0 || matches!(source, Error::Stopped) {
+        return source;
+    }
+    Error::Io(std::io::Error::other(PartialInput {
+        source,
+        sent,
+        total,
+    }))
+}
+
+fn partial_of(error: &std::io::Error) -> Option<&PartialInput> {
+    error.get_ref().and_then(|inner| inner.downcast_ref())
+}
+
 /// The error a cancellation check returns once the client cancelled the
 /// request or disconnected. Recognised by type, never by its wording.
 pub fn cancelled() -> Error {
@@ -51,6 +86,16 @@ pub fn report(error: &Error) -> ToolError {
             return ToolError::new(ErrorCode::InvalidArgument, e.to_string()).with_hint(
                 "check the tool's inputSchema in tools/list; unknown fields are rejected",
             );
+        }
+        Error::Io(e) if partial_of(e).is_some() => {
+            let p = partial_of(e).expect("checked by the guard");
+            let inner = report(&p.source);
+            return ToolError::new(inner.code, format!(
+                "{} (after {} of {} characters were already sent; the failing chunk may be partly typed)",
+                inner.message, p.sent, p.total
+            ))
+            .with_hint("part of the text is already in the app: do not retry blindly; capture or ui_snapshot the target to see what arrived, then type only the missing part")
+            .with_retryable(false);
         }
         Error::WindowNotFound => (
             ErrorCode::WindowNotFound,
@@ -125,10 +170,12 @@ pub fn report(error: &Error) -> ToolError {
                 .with_hint("the action may already have taken effect; re-observe with ui_snapshot (or capture) before retrying")
                 .with_retryable(false);
         }
-        Error::Uia(_) => (
-            ErrorCode::Internal,
-            "UI Automation failed or the app is not responding; retry once, then fall back to capture and pixel tools",
-        ),
+        // The hint says "retry once", so the flag must agree.
+        Error::Uia(_) => {
+            return ToolError::new(ErrorCode::Internal, message)
+                .with_hint("UI Automation failed or the app is not responding; retry once, then fall back to capture and pixel tools")
+                .with_retryable(true);
+        }
         Error::InvalidArgument(m) => {
             // "...; retry" marks a transient race (window moved, focus changed).
             return ToolError::new(ErrorCode::InvalidArgument, message)
@@ -263,6 +310,12 @@ mod tests {
                 false,
             ),
             (Error::Io(std::io::Error::other("disk")), "internal", false),
+            (Error::Uia("pattern failed".into()), "internal", true),
+            (
+                Error::Uia("unconfirmed: the action may have run".into()),
+                "internal",
+                false,
+            ),
         ];
         for (error, code, retryable) in cases {
             let r = crate::mcp::errors::result(&error);
@@ -285,5 +338,25 @@ mod tests {
             assert_eq!(r["content"][0]["text"], describe(&error));
             assert_eq!(s["hint"].is_string(), !report(&error).hint.is_empty());
         }
+    }
+
+    #[test]
+    fn partial_type_text_failure_reports_progress_and_forbids_blind_retry() {
+        let failed = partial_input(Error::Input("enigo".into()), 32, 100);
+        let r = report(&failed);
+        assert!(r.message.contains("32 of 100 characters"), "{}", r.message);
+        assert!(r.hint.contains("do not retry blindly"), "{}", r.hint);
+        assert!(!r.retryable);
+        // Nothing sent yet: the original error (and its retryability) stays.
+        assert!(report(&partial_input(Error::Input("enigo".into()), 0, 100)).retryable);
+        // The stop latch keys on the plain variant.
+        assert!(matches!(
+            partial_input(Error::Stopped, 5, 10),
+            Error::Stopped
+        ));
+        // A cancelled run keeps its code but is no longer blindly retryable.
+        let cancelled = report(&partial_input(cancelled(), 5, 10));
+        assert_eq!(cancelled.code, ErrorCode::Cancelled);
+        assert!(!cancelled.retryable);
     }
 }

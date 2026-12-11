@@ -1,9 +1,10 @@
 //! Bounded newline-delimited JSON-RPC over stdio. No listener or shell endpoint.
 use serde_json::{Value, json};
+use std::io::BufRead;
 use std::io::{Error, Result};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 
@@ -11,7 +12,9 @@ use crate::errors::{ToolError, cancellation};
 use crate::tools::{NAMES, list_result_json, read_only};
 
 mod wire;
-use wire::{Interrupts, Reply, error, error_data, read_message, result, strip_bom, write_response};
+use wire::{
+    Interrupts, Line, Reply, error, error_data, read_message, result, strip_bom, write_response,
+};
 
 /// Executes one validated `tools/call` request.
 ///
@@ -106,14 +109,15 @@ impl<T: Handler> Server<T> {
     fn dispatch(&mut self, message: Value, check: &dyn Fn() -> Result<()>) -> Option<Reply> {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
+        let valid_id = |v: &Value| v.is_string() || v.is_i64() || v.is_u64();
         if !message.is_object()
             || message["jsonrpc"] != "2.0"
             || method.is_none()
-            || id
-                .as_ref()
-                .is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64()))
+            || id.as_ref().is_some_and(|v| !valid_id(v))
         {
-            return Some(error(Value::Null, -32600, "Invalid JSON-RPC request"));
+            // Echo an id that is itself valid so the client can match the error.
+            let id = id.filter(valid_id).unwrap_or(Value::Null);
+            return Some(error(id, -32600, "Invalid JSON-RPC request"));
         }
         let method = method?;
         if id.is_none() {
@@ -287,6 +291,108 @@ fn handle<T: Handler>(
     replies
 }
 
+/// One item for the writer thread. Replies the reader produces itself (parse
+/// errors, duplicate ids, busy, oversize lines) travel through the same queue
+/// as the requests, so they can never overtake the reply to an earlier request.
+enum Work {
+    Message(Value),
+    Reply(Reply),
+}
+
+/// Requests accepted into the queue before further ones are answered "busy".
+const MAX_QUEUED_REQUESTS: usize = 16;
+/// Hard bound on queued items (requests and tiny replies); the reader waits
+/// beyond it, so memory stays bounded however much a client floods.
+const MAX_QUEUED_ITEMS: usize = 1024;
+
+/// Reads stdin lines into `send` until EOF or a closed queue. `queued` counts
+/// items sent and not yet taken by the writer.
+fn read_loop(
+    mut input: impl BufRead,
+    state: &Interrupts,
+    send: &mpsc::Sender<Work>,
+    queued: &AtomicUsize,
+) {
+    let push = |work: Work| {
+        while queued.load(Ordering::SeqCst) >= MAX_QUEUED_ITEMS {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        queued.fetch_add(1, Ordering::SeqCst);
+        send.send(work).is_ok()
+    };
+    loop {
+        let bytes = match read_message(&mut input) {
+            Ok(Some(Line::Message(bytes))) => bytes,
+            Ok(Some(Line::Oversize)) => {
+                // The rest of the line was discarded; later lines still work.
+                let reply = error(Value::Null, -32600, "message exceeds 1 MiB");
+                if !push(Work::Reply(reply)) {
+                    return;
+                }
+                continue;
+            }
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("MCP input: {e}");
+                return;
+            }
+        };
+        let message = match serde_json::from_slice::<Value>(strip_bom(&bytes)) {
+            Ok(message) => message,
+            Err(_) => {
+                if !push(Work::Reply(error(Value::Null, -32700, "Parse error"))) {
+                    return;
+                }
+                continue;
+            }
+        };
+        if message["jsonrpc"] == "2.0"
+            && message["method"] == "notifications/cancelled"
+            && message.get("id").is_none()
+        {
+            if let Some(id) = message["params"].get("requestId") {
+                state.cancel(id);
+            }
+            continue;
+        }
+        let id = message.get("id").cloned();
+        if id.is_none()
+            && message["jsonrpc"] == "2.0"
+            && message["method"].is_string()
+            && message["method"] != "notifications/initialized"
+        {
+            continue;
+        }
+        if let Some(id) = &id {
+            let Ok(mut pending) = state.pending.lock() else {
+                return;
+            };
+            if pending.contains_key(&id.to_string()) {
+                drop(pending);
+                let reply = error(id.clone(), -32600, "Duplicate pending request id");
+                if !push(Work::Reply(reply)) {
+                    return;
+                }
+                continue;
+            }
+            pending.insert(id.to_string(), Arc::new(AtomicBool::new(false)));
+        }
+        if queued.load(Ordering::SeqCst) >= MAX_QUEUED_REQUESTS {
+            if let Some(id) = id {
+                state.finish(&id.to_string());
+                let busy = "Server busy; retry after outstanding requests complete";
+                if !push(Work::Reply(error(id, -32000, busy))) {
+                    return;
+                }
+            }
+            continue;
+        }
+        if !push(Work::Message(message)) {
+            return;
+        }
+    }
+}
+
 /// Serves MCP over stdin/stdout until EOF.
 ///
 /// Requests already read when stdin reaches EOF are still answered, so a
@@ -295,97 +401,35 @@ fn handle<T: Handler>(
 /// window or system state changes) is refused, or stops at its next
 /// cancellation check, with error code `cancelled`: nobody is left to
 /// observe or stop the input.
+///
+/// A line over 1 MiB is discarded (memory stays bounded) and answered with a
+/// `-32600` error; the session continues with the next line.
 pub fn run(handler: impl Handler) -> Result<()> {
     let interrupts = Arc::new(Interrupts::default());
     let reader_state = interrupts.clone();
-    let output = Arc::new(Mutex::new(std::io::stdout()));
-    let reader_output = output.clone();
-    let (send, receive) = mpsc::sync_channel(16);
+    let output = Mutex::new(std::io::stdout());
+    let (send, receive) = mpsc::channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let reader_queued = queued.clone();
     std::thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        loop {
-            let bytes = match read_message(&mut input) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => break,
-                Err(e) => {
-                    eprintln!("MCP input: {e}");
-                    break;
-                }
-            };
-            let message = match serde_json::from_slice::<Value>(strip_bom(&bytes)) {
-                Ok(message) => message,
-                Err(_) => {
-                    if write_response(&reader_output, error(Value::Null, -32700, "Parse error"))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            if message["jsonrpc"] == "2.0"
-                && message["method"] == "notifications/cancelled"
-                && message.get("id").is_none()
-            {
-                if let Some(id) = message["params"].get("requestId") {
-                    reader_state.cancel(id);
-                }
-                continue;
-            }
-            let id = message.get("id").cloned();
-            if id.is_none()
-                && message["jsonrpc"] == "2.0"
-                && message["method"].is_string()
-                && message["method"] != "notifications/initialized"
-            {
-                continue;
-            }
-            if let Some(id) = &id {
-                let Ok(mut pending) = reader_state.pending.lock() else {
-                    break;
-                };
-                if pending.contains_key(&id.to_string()) {
-                    drop(pending);
-                    if write_response(
-                        &reader_output,
-                        error(id.clone(), -32600, "Duplicate pending request id"),
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                pending.insert(id.to_string(), Arc::new(AtomicBool::new(false)));
-            }
-            match send.try_send(message) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    if let Some(id) = id {
-                        reader_state.finish(&id.to_string());
-                        if write_response(
-                            &reader_output,
-                            error(
-                                id,
-                                -32000,
-                                "Server busy; retry after outstanding requests complete",
-                            ),
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => break,
-            }
-        }
+        read_loop(
+            std::io::stdin().lock(),
+            &reader_state,
+            &send,
+            &reader_queued,
+        );
         reader_state.closed.store(true, Ordering::SeqCst);
     });
     let mut server = Server::new(handler);
-    for message in receive {
-        for reply in handle(&mut server, &interrupts, message) {
-            write_response(&output, reply)?;
+    for work in receive {
+        queued.fetch_sub(1, Ordering::SeqCst);
+        match work {
+            Work::Message(message) => {
+                for reply in handle(&mut server, &interrupts, message) {
+                    write_response(&output, reply)?;
+                }
+            }
+            Work::Reply(reply) => write_response(&output, reply)?,
         }
     }
     // Dropping tools closes only our managed pause lease; helper restores state.

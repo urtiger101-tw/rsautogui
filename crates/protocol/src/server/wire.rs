@@ -86,31 +86,47 @@ pub(super) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
-pub(super) fn read_message(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+/// One line from stdin.
+#[derive(Debug, PartialEq)]
+pub(super) enum Line {
+    Message(Vec<u8>),
+    /// The line exceeded [`MAX_MESSAGE`]; it was discarded up to its newline.
+    Oversize,
+}
+
+/// Reads one line. A line over [`MAX_MESSAGE`] is consumed without being kept
+/// (memory stays bounded) and reported as [`Line::Oversize`], so the next call
+/// continues with the following line.
+pub(super) fn read_message(reader: &mut impl BufRead) -> std::io::Result<Option<Line>> {
     let mut bytes = Vec::new();
+    let mut oversize = false;
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return if bytes.is_empty() {
-                Ok(None)
+            return Ok(if oversize {
+                Some(Line::Oversize)
+            } else if bytes.is_empty() {
+                None
             } else {
-                Ok(Some(bytes))
-            };
+                Some(Line::Message(bytes))
+            });
         }
-        let count = available
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(available.len(), |n| n + 1);
-        if bytes.len() + count > MAX_MESSAGE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "MCP message exceeds 1 MiB",
-            ));
+        let newline = available.iter().position(|b| *b == b'\n');
+        let count = newline.map_or(available.len(), |n| n + 1);
+        if !oversize && bytes.len() + count > MAX_MESSAGE {
+            oversize = true;
+            bytes = Vec::new();
         }
-        bytes.extend_from_slice(&available[..count]);
+        if !oversize {
+            bytes.extend_from_slice(&available[..count]);
+        }
         reader.consume(count);
-        if bytes.last() == Some(&b'\n') {
-            return Ok(Some(bytes));
+        if newline.is_some() {
+            return Ok(Some(if oversize {
+                Line::Oversize
+            } else {
+                Line::Message(bytes)
+            }));
         }
     }
 }
@@ -171,11 +187,31 @@ pub(super) mod tests {
     }
     #[test]
     fn bounded_lines() {
-        let mut reader = std::io::Cursor::new(vec![b'x'; MAX_MESSAGE + 1]);
-        assert!(read_message(&mut reader).is_err());
         let mut reader = std::io::Cursor::new(b"{}\n{}\n");
-        assert_eq!(read_message(&mut reader).unwrap().unwrap(), b"{}\n");
-        assert_eq!(read_message(&mut reader).unwrap().unwrap(), b"{}\n");
-        assert!(read_message(&mut reader).unwrap().is_none());
+        assert_eq!(
+            read_message(&mut reader).unwrap(),
+            Some(Line::Message(b"{}\n".to_vec()))
+        );
+        assert_eq!(
+            read_message(&mut reader).unwrap(),
+            Some(Line::Message(b"{}\n".to_vec()))
+        );
+        assert_eq!(read_message(&mut reader).unwrap(), None);
+    }
+    #[test]
+    fn oversize_line_is_discarded_and_the_next_line_is_read() {
+        let mut data = vec![b'x'; MAX_MESSAGE + 10];
+        data.extend_from_slice(b"\n{\"ok\":1}\n");
+        let mut reader = std::io::BufReader::with_capacity(4096, std::io::Cursor::new(data));
+        assert_eq!(read_message(&mut reader).unwrap(), Some(Line::Oversize));
+        assert_eq!(
+            read_message(&mut reader).unwrap(),
+            Some(Line::Message(b"{\"ok\":1}\n".to_vec()))
+        );
+        assert_eq!(read_message(&mut reader).unwrap(), None);
+        // An oversize last line without a newline is still reported once.
+        let mut reader = std::io::Cursor::new(vec![b'x'; MAX_MESSAGE + 1]);
+        assert_eq!(read_message(&mut reader).unwrap(), Some(Line::Oversize));
+        assert_eq!(read_message(&mut reader).unwrap(), None);
     }
 }
