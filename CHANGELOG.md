@@ -60,6 +60,13 @@ This release closes a privacy gap found in live testing: a full-screen Remote De
 - Building the workspace without default features (`cargo build --workspace --no-default-features`) works again: the runtime DLL no longer requires the MCP session when the `agent` feature is off. CI now builds that configuration.
 - `docs/performance.md` is refreshed for this version.
 
+## 0.6.2 — 2026-12-11
+
+### Changed
+
+- Docs: `docs/vision.md` has a "常見用法" section for `window_find`: switching apps, choosing among several windows with `hint`, a just-launched app with `wait`, and the returned fields. The README and the Skill point to it.
+- The `window_find` tool description now says that friendly app names match the executable only. Another name falls back to a title substring once `wait` has passed.
+
 ## 0.6.1 — 2026-12-11
 
 ### Added
