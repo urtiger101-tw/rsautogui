@@ -771,7 +771,7 @@ MCP：`ui_snapshot`（唯讀）、`ui_click`、`ui_set_value`、`ui_wait`（唯�
 
 - `Settings::stop_key: bool`，預設 `true`。`AutoGui::before_action` 在 `stop_key && stop::chord_down()` 時回 `Error::Stopped`。
 - `src/stop.rs`：`pub fn chord_down() -> bool`（非 Windows 恆為 false）；`pub struct StopLatch`（`arm()`、`tripped()`、`check() -> Result<()>`），30 ms 輪詢 thread 設定 `AtomicBool`。
-- MCP server 對整個連線閂鎖：觸發後所有會改變狀態的工具回 `stopped` 直到重啟；唯讀工具照常。
+- MCP server 對整個連線閂鎖：觸發後所有會改變狀態的工具回 `stopped` 直到重啟；唯讀工具照常。任何工具回傳 `Error::Stopped`（例如 `before_action` 比輪詢先看到組合鍵）也會觸發閂鎖並隱藏提示視窗。
 - `hotkey` 拒絕任何包含 ctrl+alt+f12 的組合鍵（避免注入的按鍵觸發自己）。
 - 緊急停止**補充**角落 fail-safe，從不取代它。
 
@@ -780,6 +780,7 @@ MCP：`ui_snapshot`（唯讀）、`ui_click`、`ui_set_value`、`ui_wait`（唯�
 - `src/clipboard.rs` / `src/clipboard_win.rs`：`pub fn get_text() -> Result<Option<String>>`、`pub fn set_text(text: &str) -> Result<()>`。
 - `AutoGui::paste(&mut self, text: &str, restore: bool) -> Result<bool>`：設定文字、送 Ctrl+V、等待 150 ms 後還原；回傳是否已還原。
 - 只還原文字；原剪貼簿非文字時不還原，結果會說明。送 Ctrl+V 前重新確認前景視窗。
+- Windows 寫入時同時放入註冊格式 `ExcludeClipboardContentFromMonitorProcessing`（任意資料）、`CanIncludeInClipboardHistory`（DWORD 0）、`CanUploadToCloudClipboard`（DWORD 0），讓文字不進剪貼簿歷程記錄與雲端剪貼簿（還原的舊文字亦同）；任一格式設定失敗則整個寫入失敗。
 - MCP：`paste_text`；CLI：`paste <title> <text>`。
 
 ## 21. Agent 工具：等待與批次

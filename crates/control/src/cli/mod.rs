@@ -229,7 +229,38 @@ pub(crate) fn locate_target(
     }
 }
 
+/// Whether a command only reads (SPEC §23.2: allowed inside a vision
+/// delegate). `capture`, `locate` and `click` activate their window, so
+/// they are not; `mcp` starts a server that applies the same rule per tool.
+/// Anything not listed, unknown commands included, is refused.
+fn read_only_command(args: &[String]) -> bool {
+    let word = |i: usize| args.get(i).map(String::as_str);
+    match word(0) {
+        None | Some("--help" | "-h" | "__runtime-version" | "list" | "wait" | "session") => true,
+        Some("mcp") => args.len() == 1,
+        Some("window") => word(1) == Some("inspect"),
+        Some("display") => matches!(word(1), Some("list" | "capture")),
+        Some("ui") => matches!(word(1), Some("snapshot" | "wait")),
+        Some("settings") => args.len() == 1,
+        Some("vision") => args.len() == 1 || (args.len() == 2 && word(1) == Some("list")),
+        Some("screensaver") => args.len() == 1 || (args.len() == 2 && word(1) == Some("status")),
+        Some(_) => false,
+    }
+}
+
+/// Refuses commands that send input, change windows, launch apps or change
+/// settings when this process runs inside a vision delegate.
+fn delegate_guard(args: &[String], inside_delegate: bool) -> autogui::Result<()> {
+    if inside_delegate && !read_only_command(args) {
+        return Err(Error::PermissionDenied(
+            "autogui runs inside a vision delegate (AUTOGUI_VISION_CHILD=1); only read-only commands are allowed",
+        ));
+    }
+    Ok(())
+}
+
 fn run(mut args: Vec<String>) -> autogui::Result<()> {
+    delegate_guard(&args, crate::vision::inside_delegate())?;
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!("Help is provided by the launcher: run 'autogui-control --help'.");
         return Ok(());
@@ -533,5 +564,86 @@ pub fn main() {
     let code = run_cli();
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn vision_delegate_cli_allows_only_read_only_commands() {
+        let allowed: &[&[&str]] = &[
+            &[],
+            &["--help"],
+            &["-h"],
+            &["__runtime-version"],
+            &["mcp"],
+            &["list"],
+            &["list", "Notepad", "--process", "notepad.exe"],
+            &["wait", "Notepad", "present", "3"],
+            &["session"],
+            &["session", "status", "--json"],
+            &["window", "inspect", "Notepad"],
+            &["display", "list"],
+            &["display", "capture", r"\\.\DISPLAY1", "out.png"],
+            &["ui", "snapshot", "Notepad", "--max-nodes", "50"],
+            &["ui", "wait", "Notepad", "--text", "Saved"],
+            &["settings"],
+            &["vision"],
+            &["vision", "list"],
+            &["screensaver"],
+            &["screensaver", "status"],
+        ];
+        for args in allowed {
+            assert!(delegate_guard(&s(args), true).is_ok(), "{args:?}");
+        }
+        let refused: &[&[&str]] = &[
+            &["click", "Notepad", "button.png"],
+            &["type", "Notepad", "hello"],
+            &["paste", "Notepad", "hello"],
+            // These two activate the window first.
+            &["capture", "Notepad", "out.png"],
+            &["locate", "Notepad", "button.png"],
+            &["window", "activate", "Notepad"],
+            &["window", "close", "Notepad"],
+            &["window", "move", "Notepad", "1", "2"],
+            &["window"],
+            &["display", "move", r"\\.\DISPLAY2", "Notepad"],
+            &["display"],
+            &["ui", "click", "Notepad", "--name", "OK"],
+            &["ui", "set-value", "Notepad", "--text", "x"],
+            &["settings", "overlay", "off"],
+            &["settings", "action-log", "off"],
+            &["vision", "preset", "codex"],
+            &["vision", "default", "codex"],
+            &["vision", "remove", "codex"],
+            &["vision", "test"],
+            &["vision", "list", "extra"],
+            &["screensaver", "pause", "60"],
+            &["screensaver", "pause", "60", "--managed"],
+            &["screensaver", "resume"],
+            &["screensaver", "stop"],
+            &["screensaver", "status", "extra"],
+            &["mcp", "extra"],
+            &["bogus"],
+        ];
+        for args in refused {
+            let result = delegate_guard(&s(args), true);
+            assert!(
+                matches!(&result, Err(Error::PermissionDenied(m)) if m.contains("AUTOGUI_VISION_CHILD")),
+                "{args:?}: {result:?}"
+            );
+            assert_eq!(
+                errors::exit_code(result.as_ref().unwrap_err()),
+                errors::BLOCKED
+            );
+            // Outside a delegate the guard never refuses.
+            assert!(delegate_guard(&s(args), false).is_ok(), "{args:?}");
+        }
     }
 }

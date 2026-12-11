@@ -75,6 +75,12 @@ fn parse(args: Value) -> Result<Batch> {
     })
 }
 
+/// Whether `args` is a valid `run` whose every step passes `allowed` (the
+/// vision delegate's read-only test, SPEC §23.2). Invalid batches are not.
+pub(super) fn all_steps(args: &Value, allowed: &dyn Fn(&str, &Value) -> bool) -> bool {
+    parse(args.clone()).is_ok_and(|batch| batch.steps.iter().all(|(tool, a)| allowed(tool, a)))
+}
+
 /// The capture_id in a tool result (structured content first, then the JSON
 /// text block).
 fn capture_id(result: &Value) -> Option<String> {

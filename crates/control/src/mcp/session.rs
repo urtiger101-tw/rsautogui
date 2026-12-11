@@ -111,6 +111,56 @@ const READ_ONLY_AFTER_STOP: &[&str] = &[
     "wait_change",
 ];
 
+const DELEGATE_REFUSED: &str = "autogui runs inside a vision delegate (AUTOGUI_VISION_CHILD=1); only read-only tools are allowed";
+
+/// Whether a call may run inside a vision delegate (SPEC §23.2): the
+/// read-only tools above, `screensaver status`, and calls that only observe
+/// because of their arguments: `window_control` `inspect`, `window_find`
+/// with `activate:false` (so no tab is selected and no startup screen is
+/// closed) and without `ask_model`,
+/// and a `run` whose steps all pass this test. `capture` stays refused: it
+/// activates its target window.
+fn delegate_allowed(name: &str, args: &Value) -> bool {
+    let arg = |key: &str| args.get(key);
+    READ_ONLY_AFTER_STOP.contains(&name)
+        || match name {
+            "screensaver" => arg("action").and_then(Value::as_str) == Some("status"),
+            "window_control" => arg("action").and_then(Value::as_str) == Some("inspect"),
+            "window_find" => {
+                arg("activate") == Some(&Value::Bool(false))
+                    && arg("select_tab").is_none_or(|v| v == &Value::Bool(false))
+                    && arg("ask_model").is_none_or(|v| v == &Value::Bool(false))
+                    && arg("dismiss_startup").is_none_or(|v| v == &Value::Bool(false))
+            }
+            "run" => super::batch::all_steps(args, &delegate_allowed),
+            _ => false,
+        }
+}
+
+/// Refuses a call that the emergency stop or a vision delegate forbids.
+/// Returns whether the call is read-only, i.e. keeps working after the stop.
+/// `screensaver status` only reads and `resume` restores the user's
+/// settings; pause and stop change the desktop, so they stay refused. Inside
+/// a delegate `resume` is not read-only either: it would end a pause that
+/// another session owns.
+fn admit(name: &str, args: &Value, latch: &StopLatch, inside_delegate: bool) -> Result<bool> {
+    let read_only = READ_ONLY_AFTER_STOP.contains(&name)
+        || (name == "screensaver"
+            && match args.get("action").and_then(Value::as_str) {
+                Some("status") => true,
+                Some("resume") => !inside_delegate,
+                _ => false,
+            });
+    if !read_only {
+        latch.check()?;
+    }
+    // A vision delegate may look but never drive the desktop.
+    if inside_delegate && !delegate_allowed(name, args) {
+        return Err(Error::PermissionDenied(DELEGATE_REFUSED));
+    }
+    Ok(read_only)
+}
+
 impl Session {
     /// Whether input tools should show the action marker: the overlay
     /// setting is on and the emergency stop has not tripped. Read it before
@@ -220,6 +270,12 @@ impl Session {
         });
         let in_run = self.depth > 0;
         let result = DepthGuard::enter(self).dispatch(name, args, check);
+        // A tool that saw the chord itself (AutoGui::before_action, a guarded
+        // check) reports `stopped` before the poller may have sampled it;
+        // latch it so later input stays refused (SPEC §19).
+        if matches!(result, Err(Error::Stopped)) {
+            self.stop.trip();
+        }
         if self.stop.tripped() {
             crate::overlay::hide();
         }
@@ -238,23 +294,7 @@ impl Session {
         // Once the stop chord was seen, input stays refused until restart.
         self.stop.arm();
         let latch = self.stop.clone();
-        // `screensaver status` only reads and `resume` restores the user's
-        // settings; pause and stop change the desktop, so they stay refused.
-        let read_only = READ_ONLY_AFTER_STOP.contains(&name)
-            || (name == "screensaver"
-                && matches!(
-                    args.get("action").and_then(Value::as_str),
-                    Some("status" | "resume")
-                ));
-        if !read_only {
-            latch.check()?;
-            // A vision delegate (SPEC §23) may look but never drive the desktop.
-            if crate::vision::inside_delegate() {
-                return Err(Error::PermissionDenied(
-                    "autogui runs inside a vision delegate (AUTOGUI_VISION_CHILD=1); only read-only tools are allowed",
-                ));
-            }
-        }
+        let read_only = admit(name, &args, &latch, crate::vision::inside_delegate())?;
         let guarded = || {
             latch.check()?;
             check()
@@ -271,6 +311,7 @@ impl Session {
                 | "drag_path"
                 | "cursor_position"
                 | "session_status"
+                | "wait_change"
                 | "run"
         ) {
             self.capture = None;
