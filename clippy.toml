@@ -1,0 +1,21 @@
+# Repository rules enforced as lints instead of prose in AGENTS.md.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+  # No keyboard hooks or key logging.
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::SetWindowsHookExW", reason = "no keyboard hooks", allow-invalid = true },
+  { path = "windows_sys::Win32::UI::WindowsAndMessaging::SetWindowsHookExA", reason = "no keyboard hooks", allow-invalid = true },
+  { path = "windows::Win32::UI::WindowsAndMessaging::SetWindowsHookExW", reason = "no keyboard hooks", allow-invalid = true },
+  # Key state is read only for the Ctrl+Alt+F12 stop chord in src/stop.rs.
+  { path = "windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState", reason = "only src/stop.rs reads key state (stop chord)", allow-invalid = true },
+  { path = "windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardState", reason = "no key logging", allow-invalid = true },
+]
+
+disallowed-types = [
+  # No network: the server opens no socket.
+  { path = "std::net::TcpStream", reason = "no network" },
+  { path = "std::net::TcpListener", reason = "no network" },
+  { path = "std::net::UdpSocket", reason = "no network" },
+]

@@ -1,4 +1,4 @@
-//! Visual change wait (SPEC section 7.3, 21): `wait_change`.
+//! Visual change wait: `wait_change`.
 //!
 //! Read-only: it captures frames and compares them, it never sends input.
 //! A timeout is a normal result (`changed:false`), not an error.

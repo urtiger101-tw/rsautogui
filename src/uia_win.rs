@@ -1,4 +1,4 @@
-//! UI Automation over COM (Windows, feature `uia`; SPEC §18).
+//! UI Automation over COM (Windows, feature `uia`).
 //!
 //! One MTA worker thread owns every COM object. Callers send boxed jobs over
 //! a channel and wait with a timeout; a worker that does not answer in time

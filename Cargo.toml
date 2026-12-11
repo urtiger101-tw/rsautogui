@@ -33,6 +33,7 @@ unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
 
 [lints]
 workspace = true
@@ -43,7 +44,7 @@ agent = ["dep:serde", "dep:serde_json", "dep:base64"]
 locate = []
 opencv = ["dep:rustfft"]
 os = ["dep:enigo"]
-# Windows UI Automation (SPEC §18): accessibility tree, element actions, text waits.
+# Windows UI Automation: accessibility tree, element actions, text waits.
 uia = ["dep:windows"]
 
 [dependencies]

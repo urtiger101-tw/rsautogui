@@ -1,4 +1,4 @@
-//! `autogui-control vision ...` (SPEC §23): set up and test the vision
+//! `autogui-control vision ...`: set up and test the vision
 //! delegate profiles in settings.json. The MCP tools can only use them.
 //!
 //! ```text

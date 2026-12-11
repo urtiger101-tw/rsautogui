@@ -1,4 +1,4 @@
-//! SPEC section 10.1: locate on synthetic images; never touches the real screen.
+//! Locate on synthetic images; never touches the real screen.
 
 use std::time::Duration;
 

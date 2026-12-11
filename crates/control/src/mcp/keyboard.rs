@@ -22,7 +22,7 @@ struct Hotkey {
     presses: Option<u32>,
 }
 
-/// The emergency stop chord (SPEC §19) is never injected: `GetAsyncKeyState`
+/// The emergency stop chord is never injected: `GetAsyncKeyState`
 /// also sees synthetic keys, so sending it would stop the session itself.
 fn is_stop_chord(keys: &[&str]) -> bool {
     let has = |names: &[&str]| {

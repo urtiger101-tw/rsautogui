@@ -11,7 +11,7 @@ pub(crate) struct WindowSettings {
     pub(crate) failsafe: bool,
     pub(crate) failsafe_points: Vec<Point>,
     /// Mirrors `Settings::stop_key`: abort with `Error::Stopped` while
-    /// Ctrl+Alt+F12 is held (SPEC section 19).
+    /// Ctrl+Alt+F12 is held.
     pub(crate) stop_key: bool,
 }
 

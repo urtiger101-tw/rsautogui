@@ -167,7 +167,7 @@ fn ensure_restored(window: &Window) -> Result<()> {
 /// Requests the foreground for `hwnd`. When Windows refuses because of the
 /// foreground lock (a long-lived process that neither owns the foreground
 /// nor received the last input event), retries while attached to the
-/// foreground thread's input queue (SPEC §2). Returns `false` when the
+/// foreground thread's input queue. Returns `false` when the
 /// request is still refused, for example when the foreground window is
 /// elevated; the caller confirms that the foreground actually changed.
 fn set_foreground(hwnd: HWND) -> bool {

@@ -86,7 +86,7 @@ gui.screenshot_display(&display)?.save("virtual-desktop.png")?;
 - 虛擬顯示器屬於同一個 Windows 登入工作階段；所有顯示器共用滑鼠、鍵盤與前景焦點。需要與使用者輸入隔離時應使用 VM／另一個互動工作階段。
 - 桌面必須登入且解除鎖定；虛擬顯示器不繞過鎖定桌面、UAC、DRM 或 App 權限。
 - 截圖來自 XCap 的 Windows GDI monitor capture。特殊 GPU／受保護 App 可能輸出黑畫面，需以實際目標 App 確認；安裝裝置、列出螢幕與取得有效 PNG 是不同驗收階段。
-- 2026-09-27 已在 Windows 10 19045 + NVIDIA RTX 3060 Ti，透過 VDD 25.7.23 的 1920×1080 延伸顯示器實測：原生 App 移入、真實 PNG、25 個精確游標位置、CLI/MCP 圖像辨識、App 收到兩次按鈕點擊與繁體中文輸入。這是指定環境的驗收，其他 App／GPU 仍需確認。詳見 [驗證紀錄](validation-virtual-display.md)。
+- 已實測的組合：Windows 10 19045 + NVIDIA RTX 3060 Ti + VDD 25.7.23，1920×1080 延伸顯示器。其他 App／GPU 仍需自行確認。
 
 App 在不同 DPI 顯示器之間移動，或控制項取得焦點後，像素可能改變。移動完成後重新擷取目標畫面，使用當前外觀的模板；不要把 `image not found` 當成成功，也不要自動放寬辨識門檻。
 

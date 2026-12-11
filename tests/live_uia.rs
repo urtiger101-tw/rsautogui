@@ -1,4 +1,4 @@
-//! Live UI Automation test against Notepad (SPEC §18). Opens and closes a
+//! Live UI Automation test against Notepad. Opens and closes a
 //! real app window, so it is `#[ignore]`d and also requires AUTOGUI_LIVE=1:
 //!
 //! ```text

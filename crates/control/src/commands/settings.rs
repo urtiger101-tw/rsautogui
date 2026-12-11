@@ -1,5 +1,5 @@
 //! `autogui-control settings [overlay on|off] [action-log on|off]`
-//! (SPEC §22): shows or changes the per-user settings file.
+//! shows or changes the per-user settings file.
 use crate::cli::lang::tr;
 use crate::user_config::{self, ACTION_LOG_ENV, OVERLAY_ENV, UserConfig};
 use autogui::{Error, Result};

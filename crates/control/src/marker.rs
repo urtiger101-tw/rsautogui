@@ -1,4 +1,4 @@
-//! Action marker (SPEC §22): what the on-screen marker shows for one input
+//! Action marker: what the on-screen marker shows for one input
 //! action and where its parts go. Pure geometry and labels, on every
 //! platform; `overlay.rs` owns the window that draws a [`Layout`].
 //!

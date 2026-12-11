@@ -1,4 +1,4 @@
-//! Automatic window choice for `window_find` (SPEC §23): friendly app names,
+//! Automatic window choice for `window_find`: friendly app names,
 //! and the pure scoring that picks one window when several match (two
 //! Chrome windows, Blender's main window and its Preferences, ...).
 //!
@@ -449,7 +449,7 @@ fn ties_with(top: &Scored, s: &Scored) -> bool {
 }
 
 /// Orders `ranked` best score first (on equal scores the stronger hint
-/// match), then applies the tie rule of SPEC §23.1: among the candidates
+/// match), then applies the tie rule: among the candidates
 /// tying with the top one ([`ties_with`]), the one earliest in z-order (most
 /// recently used) comes first, so small bonuses (largest window, minimized)
 /// never override recency inside the margin. Call it again after filtering
@@ -646,7 +646,7 @@ mod tests {
         assert!(!ambiguous(&one));
     }
 
-    /// review-a M2 (SPEC §23.1: a tie keeps the window earlier in z-order):
+    /// review-a M2 (a tie keeps the window earlier in z-order):
     /// the "largest window" bonus must not override recency in the margin.
     #[test]
     fn tie_keeps_the_most_recent_window_over_a_larger_one() {

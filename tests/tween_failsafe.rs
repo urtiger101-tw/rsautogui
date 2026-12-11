@@ -1,4 +1,4 @@
-//! SPEC section 10.1: tween endpoints, box/center math, fail-safe geometry, pixel tolerance.
+//! Tween endpoints, box/center math, fail-safe geometry, pixel tolerance.
 
 use std::time::Duration;
 

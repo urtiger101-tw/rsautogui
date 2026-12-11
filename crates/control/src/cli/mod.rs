@@ -281,7 +281,7 @@ pub(crate) fn locate_target(
     }
 }
 
-/// Whether a command only reads (SPEC §23.2: allowed inside a vision
+/// Whether a command only reads (allowed inside a vision
 /// delegate). `capture`, `locate` and `click` activate their window, so
 /// they are not; `mcp` starts a server that applies the same rule per tool.
 /// Anything not listed, unknown commands included, is refused.
@@ -518,7 +518,7 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
             }
         }
         "paste" => {
-            // Clipboard entry (SPEC §20): one foreground check, then Ctrl+V.
+            // Clipboard entry: one foreground check, then Ctrl+V.
             active(&window)?;
             let restored = gui.paste(&args[2], true)?;
             let pasted = args[2].chars().count();

@@ -461,7 +461,7 @@ mod tests {
 
     /// Control-layer reads (capture, the locate poll's capture and scan) run
     /// without `Settings::pause` and leave it unchanged; the library API
-    /// itself still pauses (SPEC §4.4).
+    /// itself still pauses.
     #[test]
     fn control_reads_skip_the_pause_and_restore_it() {
         use autogui::{AutoGui, FakeBackend, Rgb};

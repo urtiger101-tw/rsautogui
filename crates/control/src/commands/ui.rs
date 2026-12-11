@@ -1,4 +1,4 @@
-//! `ui` CLI subcommands (SPEC §18) and the UI Automation helpers the MCP
+//! `ui` CLI subcommands and the UI Automation helpers the MCP
 //! tools (`mcp/ui.rs`) share with them.
 //!
 //! Entry point for the lead to wire into `cli/mod.rs` `run`, next to

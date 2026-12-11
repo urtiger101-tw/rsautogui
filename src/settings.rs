@@ -9,7 +9,7 @@ pub struct Settings {
     pub failsafe_points: Vec<Point>,
     pub minimum_duration: Duration,
     pub darwin_catch_up: Duration,
-    /// Abort with `Error::Stopped` while Ctrl+Alt+F12 is held (SPEC section 19).
+    /// Abort with `Error::Stopped` while Ctrl+Alt+F12 is held.
     pub stop_key: bool,
 }
 

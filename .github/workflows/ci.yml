@@ -48,6 +48,12 @@ jobs:
       - name: Build (no default features)
         run: cargo build --workspace --no-default-features --locked
 
+      # Rules that replaced prose in AGENTS.md: live tests stay ignored, no network
+      # crates, no tracked plans/archives/status logs, links resolve, the router
+      # stays small and the Skill lists every MCP tool. Also part of Test below.
+      - name: Repo and doc policy
+        run: cargo test --locked -p autogui --test repo_policy --test doc_policy && cargo test --locked -p autogui-protocol --test skill_sync
+
       # Live tests that move the real mouse/keyboard are #[ignore]d and need
       # AUTOGUI_LIVE=1; they never run here.
       - name: Test
@@ -70,7 +76,7 @@ jobs:
     name: Linux (compile check)
     # Pinned image: the apt package names below are those of Ubuntu 24.04.
     runs-on: ubuntu-24.04
-    # SPEC: non-Windows targets must compile. Linux is not a supported runtime
+    # Non-Windows targets must compile. Linux is not a supported runtime
     # target yet, so this job reports without blocking.
     continue-on-error: true
     timeout-minutes: 45

@@ -94,8 +94,7 @@ pub fn report(error: &Error) -> ToolError {
         Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound && partial_of(e).is_none() => {
             return ToolError::from_io(e);
         }
-        Error::Io(e) if partial_of(e).is_some() => {
-            let p = partial_of(e).expect("checked by the guard");
+        Error::Io(e) if let Some(p) = partial_of(e) => {
             let inner = report(&p.source);
             return ToolError::new(inner.code, format!(
                 "{} (after {} of {} characters were already sent; the failing chunk may be partly typed)",

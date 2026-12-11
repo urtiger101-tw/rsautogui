@@ -1,4 +1,5 @@
 //! Versioned C boundary: no Rust allocator or unwinding crosses the DLL boundary.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
 use autogui_control_core as app;
 #[cfg(feature = "agent")]
 use serde_json::Value;

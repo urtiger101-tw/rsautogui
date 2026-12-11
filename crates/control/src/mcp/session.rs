@@ -42,7 +42,7 @@ pub struct Session {
     pub(super) capture: Option<CaptureProof>,
     /// Screensaver pause owned by this session (`mcp/screensaver.rs`).
     pub(super) pause: Option<super::screensaver::PauseLease>,
-    /// Ctrl+Alt+F12 latch for this connection (SPEC §19).
+    /// Ctrl+Alt+F12 latch for this connection.
     stop: StopLatch,
     /// UI Automation client and element refs (`mcp/ui.rs`).
     pub(super) ui: super::ui::UiState,
@@ -52,7 +52,7 @@ pub struct Session {
     /// Only [`DepthGuard`] changes it.
     depth: u32,
     /// The overlay setting as read by the latest `call`; the action marker
-    /// follows it (SPEC §22).
+    /// follows it.
     marker_on: bool,
     /// Hides the on-screen notice when the connection ends.
     _notice: NoticeGuard,
@@ -113,7 +113,7 @@ const READ_ONLY_AFTER_STOP: &[&str] = &[
 
 const DELEGATE_REFUSED: &str = "autogui runs inside a vision delegate (AUTOGUI_VISION_CHILD=1); only read-only tools are allowed";
 
-/// Whether a call may run inside a vision delegate (SPEC §23.2): the
+/// Whether a call may run inside a vision delegate: the
 /// read-only tools above, `screensaver status`, and calls that only observe
 /// because of their arguments: `window_control` `inspect`, `window_find`
 /// with `activate:false` (so no tab is selected and no startup screen is
@@ -246,7 +246,7 @@ impl Session {
         Ok(format!("c{}", self.capture_generation))
     }
     /// Runs one MCP tool. Shows the on-screen notice and writes the action
-    /// log (SPEC §22) around [`dispatch`](Self::dispatch); `run` steps come
+    /// log around [`dispatch`](Self::dispatch); `run` steps come
     /// back through here, so each step is logged on its own.
     pub fn call(
         &mut self,
@@ -272,7 +272,7 @@ impl Session {
         let result = DepthGuard::enter(self).dispatch(name, args, check);
         // A tool that saw the chord itself (AutoGui::before_action, a guarded
         // check) reports `stopped` before the poller may have sampled it;
-        // latch it so later input stays refused (SPEC §19).
+        // latch it so later input stays refused.
         if matches!(result, Err(Error::Stopped)) {
             self.stop.trip();
         }

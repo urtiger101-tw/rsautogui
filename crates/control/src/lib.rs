@@ -1,5 +1,6 @@
 //! CLI commands and MCP tool session behind `autogui-control`.
 //! The PyAutoGUI-compatible library API lives in the `autogui` crate.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod action_log;
 pub mod cli;
 pub(crate) mod commands;

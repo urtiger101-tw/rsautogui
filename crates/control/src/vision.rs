@@ -1,4 +1,4 @@
-//! Vision delegate (SPEC §23): send a screenshot to a separate, cheaper model
+//! Vision delegate: send a screenshot to a separate, cheaper model
 //! that the **user** configured, and return its short answer to the agent.
 //!
 //! The server itself still opens no network connection and has no API key:
@@ -62,7 +62,7 @@ pub(crate) const CHILD_ENV: &str = "AUTOGUI_VISION_CHILD";
 pub(crate) const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 /// Default and maximum time one delegate call may take. The capture proof
 /// `vision_ask` returns lasts only 60 s from the capture, so an answer that
-/// takes longer comes back marked `capture_expired` (SPEC §23.2).
+/// takes longer comes back marked `capture_expired`.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const MAX_TIMEOUT_SECS: f64 = 600.0;
 /// Most bytes of answer kept (the end of stdout or of the output file).

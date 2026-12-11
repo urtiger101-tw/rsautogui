@@ -1,4 +1,4 @@
-//! Live clipboard round trip (SPEC §20). Touches the real Windows clipboard.
+//! Live clipboard round trip. Touches the real Windows clipboard.
 //!
 //! Ignored by default; run with `AUTOGUI_LIVE=1 cargo test -- --ignored`.
 #![cfg(windows)]
