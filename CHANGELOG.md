@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Setup started from a PowerShell 7 terminal**: `AutoGui-<version>-setup.exe` exited 1 when launched from `pwsh`. Setup passed PowerShell 7's `PSModulePath` on to the Windows PowerShell 5.1 that runs `install.ps1` and `uninstall.ps1`, which then could not load `Get-FileHash`. On an upgrade the old uninstall failed as well, so Setup moved the existing installation to `AutoGui.preserved-<timestamp>` and left no working program. Setup and the uninstaller now give the package scripts the Windows PowerShell 5.1 default module path. Launching from Explorer, `cmd` or Windows PowerShell was not affected. `tests/inno-setup.ps1` now also installs, upgrades and uninstalls with Setup started from `pwsh` (skipped when `pwsh` is not installed).
+
 ## 0.5.0 — 2026-12-11
 
 ### Added
