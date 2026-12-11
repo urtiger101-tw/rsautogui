@@ -43,6 +43,11 @@ jobs:
       - name: Clippy (no default features)
         run: cargo clippy -p autogui --no-default-features --all-targets --locked -- -D warnings
 
+      # The DLL and launcher must also build without the default features
+      # (no agent/MCP session, no OS backends).
+      - name: Build (no default features)
+        run: cargo build --workspace --no-default-features --locked
+
       # Live tests that move the real mouse/keyboard are #[ignore]d and need
       # AUTOGUI_LIVE=1; they never run here.
       - name: Test
