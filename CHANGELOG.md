@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Docs: `docs/vision.md` has a "常見用法" section for `window_find`: switching apps, choosing among several windows with `hint`, a just-launched app with `wait`, and the returned fields. The README and the Skill point to it.
+- The `window_find` tool description now says that friendly app names match the executable only. Another name falls back to a title substring once `wait` has passed.
+
 ## 0.6.1 — 2026-12-11
 
 ### Added

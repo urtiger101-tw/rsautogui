@@ -11,11 +11,12 @@ AutoGui 新增兩個 MCP 工具：
 {"name":"window_find","arguments":{"app":"chrome","hint":"Gmail"}}
 {"name":"window_find","arguments":{"app":"blender","hint":"scene.blend"}}
 {"name":"window_find","arguments":{"app":"browser","hint":"YouTube Studio","ask_model":true}}
+{"name":"window_find","arguments":{"app":"blender","wait":30}}
 ```
 
 | 參數 | 說明 |
 |---|---|
-| `app` | 友善名稱或執行檔名稱：chrome、edge、firefox、browser（所有瀏覽器）、blender、vscode、notepad、explorer、terminal、word、excel、unity、godot…；沒有符合的 process 時改當標題子字串 |
+| `app` | 友善名稱或執行檔名稱：chrome、edge、firefox、browser（所有瀏覽器）、blender、vscode、notepad、explorer、terminal、word、excel、unity、godot…。友善名稱只比對執行檔；其他名稱沒有符合的 process 時，等 `wait` 用完才改當標題子字串 |
 | `title` | 必要的標題子字串 |
 | `hint` | 想要的視窗內容：分頁標題、檔名、專案名稱；用來評分，不是硬性條件 |
 | `activate` | 預設 `true`：切到前景（最小化時先還原） |
@@ -25,6 +26,43 @@ AutoGui 新增兩個 MCP 工具：
 | `dismiss_startup` | 預設 `true`：剛啟動（2 分鐘內）的 Blender 會自動按 Esc 關閉啟動畫面一次 |
 
 評分依據：hint 出現在標題或分頁、前景視窗、最近使用（z-order）、主視窗優先於對話框／工具視窗／其他虛擬桌面的視窗／極小視窗。回傳 `reasons`、`ambiguous`、`decided_by` 與最多 10 個 `candidates`（各有 target）。選錯時，用其他候選的 target 呼叫 `window_control activate`。
+
+### 常見用法
+
+**切到已開啟的 App。** 只有一個視窗時，給 `app` 就夠了：
+
+```json
+{"name":"window_find","arguments":{"app":"chrome"}}
+```
+
+**同時開了多個視窗。** 加上 `hint` 指定要哪一個。hint 會比對標題；瀏覽器標題沒有時，也會比對背景分頁名稱，並選取符合的分頁：
+
+```json
+{"name":"window_find","arguments":{"app":"chrome","hint":"Google One"}}
+```
+
+沒給 hint 而分數接近時，回傳 `ambiguous: true`，並選最近使用的視窗（`decided_by: "z-order (most recently used)"`）。從 `candidates` 確認選得對不對；選錯就改用另一個候選的 target。
+
+**剛啟動的 App（例如 Blender）。** 啟動後立刻呼叫，並給 `wait`：
+
+```json
+{"name":"window_find","arguments":{"app":"blender","wait":30}}
+```
+
+- `wait` 期間每 150 ms 重新尋找，直到 App 自己的視窗出現。
+- `blender.exe` 啟動時會先開一個標題是自身路徑的終端機視窗。友善名稱只比對執行檔，所以不會選到這個終端機。
+- 剛啟動的 App 常拒絕切到前景，因此啟用失敗時會重試最多 3 秒。
+- Blender 啟動未滿 2 分鐘時，會等它滿 4 秒（啟動畫面已畫好），再按 Esc 關閉啟動畫面一次。結果會回報 `startup_dismissed: {"keys":["escape"],"process_age_ms":4000}`；同一個 Blender process 不會再按第二次。要保留啟動畫面時，傳 `dismiss_startup:false`。
+- 若是從終端機啟動 Blender，改用同一資料夾內的 `blender-launcher.exe`，就不會多出那個終端機視窗。
+
+| 回傳欄位 | 說明 |
+|---|---|
+| `target` | 選中的視窗，後續 `capture`、`ui_snapshot`、`click_at` 等工具都用它 |
+| `reasons` / `score` | 選它的理由與分數 |
+| `ambiguous` / `decided_by` | 是否分數接近，以及最後如何決定：`score`、`z-order (most recently used)` 或 `model` |
+| `candidates` | 依排名排列的候選，各有 `target`、`title`、`process`、`score` 與 `reasons` |
+| `tab` | 選取的瀏覽器分頁；沒有選取時為 null |
+| `startup_dismissed` | 關閉啟動畫面時為 `{keys, process_age_ms}`，否則為 null |
 
 ## 視覺委派模型：設定
 
