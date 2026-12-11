@@ -18,7 +18,6 @@ fn layer(hwnd: isize, frame: Rect) -> Layer {
         owned_by_target: false,
         thread: OTHER_THREAD,
         kind: Kind::Other,
-        popup: false,
         layered: Layered::No,
     }
 }
@@ -113,12 +112,12 @@ fn windows_in_front_cover_unless_hidden_excluded_transparent_or_the_targets_own(
         ..per_pixel
     }));
     // The target's own windows: owned (anywhere on the GW_OWNER chain), or
-    // a menu, combo box list or other popup of its UI thread.
+    // an unowned menu, combo box list or tooltip of its UI thread.
     assert!(!covers(Layer {
         owned_by_target: true,
         ..layer(1, full)
     }));
-    for kind in [Kind::Menu, Kind::ComboList] {
+    for kind in [Kind::Menu, Kind::ComboList, Kind::Tooltip] {
         assert!(!covers(Layer {
             kind,
             thread: TARGET_THREAD,
@@ -129,12 +128,9 @@ fn windows_in_front_cover_unless_hidden_excluded_transparent_or_the_targets_own(
             ..layer(1, full)
         }));
     }
-    assert!(!covers(Layer {
-        popup: true,
-        thread: TARGET_THREAD,
-        ..layer(1, full)
-    }));
-    // Another top-level window of the same thread (not a popup) covers.
+    // Re-review finding 1: any other unowned window of the same thread,
+    // framed or a frameless WS_POPUP (a second chat or account window of a
+    // Qt, WPF, WinForms or Electron app), covers.
     assert!(covers(Layer {
         thread: TARGET_THREAD,
         ..layer(1, full)
@@ -177,6 +173,42 @@ fn windows_in_front_cover_unless_hidden_excluded_transparent_or_the_targets_own(
     );
 }
 
+/// Re-review finding 2: a z-order walk that did not end (over MAX_LAYERS
+/// windows, or a loop) refuses, even with no area to check.
+#[test]
+fn an_unfinished_z_order_walk_fails_closed() {
+    let region = Rect::new(100, 200, 800, 500);
+    for purpose in [Purpose::Capture, Purpose::Input] {
+        assert!(walk_covers(None, TARGET_THREAD, &[region], purpose));
+        assert!(walk_covers(None, TARGET_THREAD, &[], purpose));
+        assert!(!walk_covers(Some(&[]), TARGET_THREAD, &[region], purpose));
+    }
+    let behind_nothing = [Layer {
+        excluded: true,
+        ..layer(1, region)
+    }];
+    assert!(!walk_covers(
+        Some(&behind_nothing),
+        TARGET_THREAD,
+        &[region],
+        Purpose::Capture
+    ));
+    let opaque = [layer(1, Rect::new(300, 300, 50, 50))];
+    let areas = [Rect::new(0, 0, 10, 10), Rect::new(320, 320, 1, 1)];
+    assert!(walk_covers(
+        Some(&opaque),
+        TARGET_THREAD,
+        &areas,
+        Purpose::Input
+    ));
+    assert!(!walk_covers(
+        Some(&opaque),
+        TARGET_THREAD,
+        &areas[..1],
+        Purpose::Input
+    ));
+}
+
 #[test]
 fn hit_tests_accept_only_the_target_and_its_own_windows() {
     let shows = |l: Layer| shows_target(Some(&l), TARGET, TARGET_THREAD, Purpose::Input);
@@ -198,7 +230,12 @@ fn hit_tests_accept_only_the_target_and_its_own_windows() {
         ..layer(2, any)
     }));
     assert!(shows(Layer {
-        popup: true,
+        kind: Kind::Tooltip,
+        thread: TARGET_THREAD,
+        ..layer(2, any)
+    }));
+    // Re-review finding 1: another unowned window of the same thread.
+    assert!(!shows(Layer {
         thread: TARGET_THREAD,
         ..layer(2, any)
     }));
@@ -723,7 +760,22 @@ fn covering_windows_on_the_real_desktop() {
         assert!(!input(Point::new(700, 450)), "covered input point");
         assert!(input(Point::new(300, 450)), "uncovered input point");
     }
-    // Owned by the target and not a popup: the owner rule alone allows it.
-    let _owned = TestWindow::new(quiet, 0, full, target.0 as isize, false, true);
+    // Re-review finding 1: an unowned, frameless WS_POPUP window of the
+    // target's own thread (another window of the same app) is refused.
+    {
+        let _same = TestWindow::new(quiet, WS_POPUP, full, 0, false, true);
+        let ok = capture(&window);
+        println!(
+            "same-thread unowned WS_POPUP: capture {}",
+            if ok { "allowed" } else { "refused" }
+        );
+        assert!(!ok, "same-thread unowned WS_POPUP");
+        assert!(
+            !input(Point::new(500, 450)),
+            "same-thread unowned WS_POPUP input"
+        );
+    }
+    // Owned by the target: the owner rule allows it.
+    let _owned = TestWindow::new(quiet, WS_POPUP, full, target.0 as isize, false, true);
     assert!(capture(&window), "owned by the target");
 }

@@ -64,6 +64,8 @@ pub(crate) enum Kind {
     Menu,
     /// `ComboLBox`, a native combo box's dropdown list (owned by no one).
     ComboList,
+    /// `tooltips_class32`, a common-controls tooltip.
+    Tooltip,
     /// `SysShadow`, the system's menu and tooltip shadow.
     Shadow,
     Other,
@@ -86,8 +88,6 @@ pub(crate) struct Layer {
     /// Its UI thread.
     pub thread: u32,
     pub kind: Kind,
-    /// WS_POPUP style.
-    pub popup: bool,
     pub layered: Layered,
 }
 
@@ -96,13 +96,16 @@ impl Layer {
         target_thread != 0 && self.thread == target_thread
     }
 
-    /// The target's own content: a window it owns, or a menu, dropdown or
-    /// other popup of the target's UI thread. A `#32768` menu opened from
+    /// The target's own content: a window it owns (GW_OWNER chain), or an
+    /// unowned transient window of a known class (menu, combo box list,
+    /// tooltip) on the target's UI thread. Other unowned windows of that
+    /// thread, frameless WS_POPUP ones included (a second window of a Qt,
+    /// WPF, WinForms or Electron app), are not. A `#32768` menu opened from
     /// another window of the same thread passes too.
     fn targets_own(&self, target_thread: u32) -> bool {
         self.owned_by_target
             || (self.same_thread(target_thread)
-                && (self.popup || matches!(self.kind, Kind::Menu | Kind::ComboList)))
+                && matches!(self.kind, Kind::Menu | Kind::ComboList | Kind::Tooltip))
     }
 }
 
@@ -141,6 +144,22 @@ pub(crate) fn covering_layer(
     layers
         .iter()
         .find(|layer| covers(layer, target_thread, area, purpose))
+}
+
+/// Whether the windows in front of the target show in any of `areas`;
+/// `walk` is `None` when the z-order walk did not end (more than
+/// [`MAX_LAYERS`] windows, or a loop while windows change): fail closed.
+pub(crate) fn walk_covers(
+    walk: Option<&[Layer]>,
+    target_thread: u32,
+    areas: &[Rect],
+    purpose: Purpose,
+) -> bool {
+    walk.is_none_or(|layers| {
+        areas
+            .iter()
+            .any(|&area| covering_layer(layers, target_thread, area, purpose).is_some())
+    })
 }
 
 /// Whether the window hit-tested at a point is acceptable: the target or
@@ -249,12 +268,8 @@ impl Target for Window {
     ) -> Result<()> {
         let target = self.hwnd();
         let thread = win::window_thread(target);
-        let in_front = match win::layers_above(target) {
-            None => true, // the walk did not end: fail closed
-            Some(layers) => areas
-                .iter()
-                .any(|&area| covering_layer(&layers, thread, area, purpose).is_some()),
-        };
+        let walk = win::layers_above(target);
+        let in_front = walk_covers(walk.as_deref(), thread, areas, purpose);
         let hit = || first_covered(points, target, thread, purpose, |p| win::root_at(p, target));
         if in_front || hit().is_some() {
             return Err(Error::PermissionDenied(message));
@@ -332,10 +347,9 @@ mod win {
         SetThreadDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes,
-        GetWindow, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WDA_EXCLUDEFROMCAPTURE,
-        WS_EX_LAYERED, WS_POPUP,
+        GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindow,
+        GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, LWA_ALPHA, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED,
     };
 
     /// Longest owner chain followed from a window towards the target.
@@ -432,7 +446,7 @@ mod win {
     /// held, for the GetWindowRect fallback.
     fn describe(hwnd: isize, target: isize) -> Layer {
         let handle = hwnd as HWND;
-        let mut class = [0u16; 16];
+        let mut class = [0u16; 32];
         let mut cloaked = 0u32;
         let mut affinity = 0u32;
         let mut outer = RECT::default();
@@ -441,21 +455,10 @@ mod win {
         // pointer is a live, writable local of the size passed (`class`
         // holds `class.len()` u16s including the terminator, `cloaked` is the
         // 4-byte value DWMWA_CLOAKED writes).
-        let (
-            visible,
-            minimized,
-            style,
-            ex_style,
-            thread,
-            class_len,
-            cloak_hr,
-            affinity_ok,
-            rect_ok,
-        ) = unsafe {
+        let (visible, minimized, ex_style, thread, class_len, cloak_hr, affinity_ok, rect_ok) = unsafe {
             (
                 IsWindowVisible(handle) != 0,
                 IsIconic(handle) != 0,
-                GetWindowLongW(handle, GWL_STYLE) as u32,
                 GetWindowLongW(handle, GWL_EXSTYLE) as u32,
                 GetWindowThreadProcessId(handle, std::ptr::null_mut()),
                 GetClassNameW(handle, class.as_mut_ptr(), class.len() as i32),
@@ -475,6 +478,8 @@ mod win {
             Kind::Menu
         } else if is("ComboLBox") {
             Kind::ComboList
+        } else if is("tooltips_class32") {
+            Kind::Tooltip
         } else if is("SysShadow") {
             Kind::Shadow
         } else {
@@ -494,7 +499,6 @@ mod win {
             owned_by_target: owned_by(handle, target),
             thread,
             kind,
-            popup: style & WS_POPUP != 0,
             layered: if ex_style & WS_EX_LAYERED != 0 {
                 layered(handle)
             } else {
@@ -543,7 +547,6 @@ mod win {
                 owned_by_target: false,
                 thread: 0,
                 kind: Kind::Other,
-                popup: false,
                 layered: Layered::No,
             });
         }
