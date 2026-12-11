@@ -89,6 +89,11 @@ pub fn report(error: &Error) -> ToolError {
                 "check the tool's inputSchema in tools/list; unknown fields are rejected",
             );
         }
+        // not_found messages are written for the agent (window_find, vision
+        // programs, templates): "io: " only obscures them.
+        Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound && partial_of(e).is_none() => {
+            return ToolError::from_io(e);
+        }
         Error::Io(e) if partial_of(e).is_some() => {
             let p = partial_of(e).expect("checked by the guard");
             let inner = report(&p.source);
@@ -334,7 +339,8 @@ mod tests {
             let expected = match &error {
                 Error::Io(e)
                     if autogui_protocol::is_cancellation(e)
-                        || e.kind() == std::io::ErrorKind::InvalidInput =>
+                        || e.kind() == std::io::ErrorKind::InvalidInput
+                        || e.kind() == std::io::ErrorKind::NotFound =>
                 {
                     e.to_string()
                 }
