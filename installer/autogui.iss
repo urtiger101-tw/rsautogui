@@ -76,8 +76,26 @@ begin
   Result := ExpandConstant('{app}\.install\manifest.json');
 end;
 
+function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+// Setup inherits the environment of whatever started it. Launched from a
+// PowerShell 7 terminal, PSModulePath lists PowerShell 7's own modules first;
+// Windows PowerShell 5.1 then autoloads Microsoft.PowerShell.Utility from
+// there, fails, and Get-FileHash is missing in install.ps1 and uninstall.ps1.
+// (PowerShell 7 cleans PSModulePath only for a powershell.exe it starts
+// itself, not for grandchildren started by Setup.) The child therefore gets
+// the Windows PowerShell 5.1 default module path.
+procedure UseWindowsPowerShellModulePath();
+begin
+  if not SetEnvironmentVariable('PSModulePath',
+    ExpandConstant('{userdocs}\WindowsPowerShell\Modules;{commonpf64}\WindowsPowerShell\Modules;{sys}\WindowsPowerShell\v1.0\Modules')) then
+    Log('Could not reset PSModulePath for the package script.');
+end;
+
 function RunPackageScript(const ScriptPath, Arguments: String; var ResultCode: Integer): Boolean;
 begin
+  UseWindowsPowerShellModulePath();
   // ExecAndLogOutput (Inno Setup 6.4+) copies the script's output into the
   // Setup/uninstall log so install.ps1 failures can be diagnosed.
   Result := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),

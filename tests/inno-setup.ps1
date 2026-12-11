@@ -69,6 +69,38 @@ Assert (-not (Test-Path -LiteralPath $registryKey)) 'Uninstall left the registra
 $recovery=@(Get-ChildItem -LiteralPath $fixture -Directory -Filter 'program.recovery-*')
 Assert ($recovery.Count -ge 1) 'Recovery backups were not retained'
 
+# Setup started from a PowerShell 7 terminal inherits PowerShell 7's PSModulePath,
+# and Windows PowerShell 5.1 then cannot load Get-FileHash in install.ps1 or
+# uninstall.ps1. (pwsh cleans the path only for a powershell.exe it starts
+# itself.) Install, upgrade (which runs the old uninstall.ps1) and uninstall are
+# started from pwsh exactly as a user would; skipped when pwsh is not installed.
+$pwsh=Get-Command pwsh.exe -ErrorAction SilentlyContinue
+$ps7Result='PowerShell 7 launch skipped (no pwsh)'
+if ($pwsh) {
+    function Run-SetupFromPwsh([string]$File,[string[]]$Options) {
+        $env:AUTOGUI_TEST_SETUP=$File
+        $env:AUTOGUI_TEST_SETUP_ARGS=(@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') + $Options) -join ' '
+        try {
+            & $pwsh.Source -NoProfile -NonInteractive -Command 'exit (Start-Process -FilePath $env:AUTOGUI_TEST_SETUP -ArgumentList $env:AUTOGUI_TEST_SETUP_ARGS -Wait -PassThru).ExitCode'
+            return $LASTEXITCODE
+        } finally {
+            Remove-Item Env:AUTOGUI_TEST_SETUP, Env:AUTOGUI_TEST_SETUP_ARGS -ErrorAction SilentlyContinue
+        }
+    }
+    $ps7=Join-Path $fixture 'program-ps7'
+    $code=Run-SetupFromPwsh $setup @("/DIR=""$ps7""","/LOG=""$(Join-Path $fixture 'install-ps7-1.log')""")
+    Assert ($code -eq 0) "Install started from pwsh exited $code; see install-ps7-1.log"
+    $code=Run-SetupFromPwsh $setup @("/DIR=""$ps7""","/LOG=""$(Join-Path $fixture 'install-ps7-2.log')""")
+    Assert ($code -eq 0) "Upgrade started from pwsh exited $code; see install-ps7-2.log"
+    Assert (-not (Select-String -LiteralPath (Join-Path $fixture 'install-ps7-2.log') -Pattern 'uninstall.ps1 did not complete' -Quiet)) 'Old uninstall.ps1 failed during the upgrade started from pwsh'
+    Assert (@(Get-ChildItem -LiteralPath $fixture -Directory -Filter 'program-ps7.preserved-*').Count -eq 0) 'Upgrade started from pwsh moved the old install aside'
+    Assert (Test-Path -LiteralPath (Join-Path $ps7 '.install\manifest.json')) 'Upgrade started from pwsh did not write a manifest'
+    $code=Run-SetupFromPwsh "$ps7.setup\unins000.exe" @()
+    Assert ($code -eq 0) "Uninstall started from pwsh exited $code"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $ps7 '.install'))) 'Uninstall started from pwsh left the manifest'
+    $ps7Result='PowerShell 7 launch'
+}
+
 # Partial-uninstall leftovers: a modified program file keeps the manifest and
 # uninstall.ps1 removes itself. Silent Setup refuses by default and, with
 # /PRESERVELEFTOVERS=1, moves the directory aside and installs cleanly.
@@ -101,4 +133,4 @@ $code=Run-Setup $setup @("/DIR=""$collision""","/LOG=""$(Join-Path $fixture 'ins
 Assert ($code -ne 0) 'Collision install unexpectedly succeeded'
 Assert (-not (Test-Path -LiteralPath (Join-Path $collision 'autogui-control.exe'))) 'Collision left program files'
 Assert ((Get-Content -LiteralPath (Join-Path $collision 'user-file.txt') -Raw).Trim() -eq 'keep') 'Collision changed user file'
-Write-Host "PASS inno-setup: test AppId $appId, fresh install, upgrade, uninstall, partial-uninstall leftovers, collision exit $code; isolated fixture $fixture"
+Write-Host "PASS inno-setup: test AppId $appId, fresh install, upgrade, uninstall, $ps7Result, partial-uninstall leftovers, collision exit $code; isolated fixture $fixture"
