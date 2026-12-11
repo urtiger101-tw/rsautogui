@@ -216,6 +216,14 @@ autogui-control paste "記事本" "多語言 text ✓"    # 透過剪貼簿貼�
 
 ## 畫面辨識與 App 控制
 
+透過 MCP 切換 App 時，用 `window_find`：
+
+- `{app:"chrome"}`：切到 Chrome。
+- `{app:"chrome", hint:"Google One"}`：開了多個視窗時，指定要哪一個；也會比對背景分頁名稱。
+- `{app:"blender", wait:30}`：剛啟動的 App。等它的視窗出現，並自動關閉 Blender 啟動畫面。
+
+詳見 [自動切換視窗與視覺委派模型](docs/vision.md)。
+
 完整操作方式見 [繁體中文指南](docs/recognition-app-control.md)。CLI 提供指定視窗的截圖、找圖、點擊與文字輸入；標題或圖像符合多個目標時會回報錯誤並停止。
 
 ```powershell
