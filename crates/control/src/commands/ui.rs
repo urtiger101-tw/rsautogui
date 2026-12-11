@@ -40,6 +40,9 @@ pub(crate) const MAX_SET_VALUE_CHARS: usize = 20_000;
 mod click;
 mod wait;
 
+/// Shared with the capture and pointer-proof coverage checks (`mcp/input.rs`).
+#[cfg(feature = "agent")]
+pub(crate) use click::root_window_at;
 pub(crate) use click::{ClickAction, Method, method, parse_action, pin, real_click, selector};
 pub(crate) use wait::{WaitSpec, validate_wait, wait};
 

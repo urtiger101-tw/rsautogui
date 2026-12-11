@@ -164,9 +164,11 @@ pub(crate) fn require_uncovered(root_at_point: Option<isize>, target: isize) -> 
     }
 }
 
-/// Root (top-level) window under a desktop physical-pixel point.
+/// Root (top-level) window under a desktop physical-pixel point. Hit
+/// testing skips hidden, cloaked and click-through (`WS_EX_LAYERED |
+/// WS_EX_TRANSPARENT`) windows such as AutoGui's notice and marker.
 #[cfg(windows)]
-fn root_window_at(point: Point) -> Option<isize> {
+pub(crate) fn root_window_at(point: Point) -> Option<isize> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -196,7 +198,7 @@ fn root_window_at(point: Point) -> Option<isize> {
 }
 
 #[cfg(not(windows))]
-fn root_window_at(_: Point) -> Option<isize> {
+pub(crate) fn root_window_at(_: Point) -> Option<isize> {
     None
 }
 

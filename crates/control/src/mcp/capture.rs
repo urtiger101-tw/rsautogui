@@ -1,11 +1,13 @@
 //! `capture` and `display_capture`: lossless PNG (or opt-in JPEG) results,
 //! `max_width` scaling, Set-of-Mark overlays and the single-use capture
 //! proof for pointer tools.
-use super::input::CaptureProof;
+use super::input::{
+    COVERED_CAPTURE, CaptureProof, require_shown, sample_points, visible_bounds, visible_geometry,
+};
 use super::marks;
 use super::session::{Session, decode, rect};
 use super::ui;
-use crate::cli::{active, capture_region, screen_region};
+use crate::cli::{active, capture_region};
 use autogui::{Error, Rect, Result, Screenshot};
 use base64::Engine;
 use serde::Deserialize;
@@ -245,23 +247,30 @@ fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -
     check()?;
     window.activate()?;
     active(&window)?;
-    let bounds = window.box_rect()?;
+    // The visible frame only: GetWindowRect's invisible borders would add a
+    // strip of the windows behind.
+    let (bounds, region) = visible_geometry(session.gui()?, &window, display.as_ref())?;
     check()?;
-    let region = screen_region(session.gui()?, &window, display.as_ref())?;
     if i64::from(region.width) * i64::from(region.height) > 16_777_216 {
         return Err(Error::InvalidArgument(
             "capture exceeds 16 megapixels; resize window",
         ));
     }
+    // Privacy: never return another window's pixels as the target's. A
+    // window in front (another app, a remote session) refuses the capture,
+    // checked before and again after the pixels are read.
+    let samples = sample_points(region);
+    require_shown(&window, &samples, COVERED_CAPTURE)?;
     let frame = capture_region(session.gui()?, display.as_ref(), region)?;
     active(&window)?;
+    require_shown(&window, &samples, COVERED_CAPTURE)?;
     let snapshot = if marked {
         check()?;
         Some(ui::snapshot_for_marks(session, &window, check)?)
     } else {
         None
     };
-    if bounds != window.box_rect()? {
+    if bounds != visible_bounds(&window)? {
         return Err(Error::InvalidArgument("window moved during capture; retry"));
     }
     check()?;
