@@ -110,7 +110,7 @@ pub(crate) fn has_tabs(process: Option<&str>) -> bool {
     is_browser(process) || process.is_some_and(|p| TABBED_APPS.contains(&exe_base(p).as_str()))
 }
 
-/// Whether `text` is a byte size such as `16.7 MB`, `512KB` or `1,024 kB`.
+/// Whether `text` is a byte size such as `16.7 MB`, `512KB`, `1,024 kB` or `3 G`.
 fn is_byte_size(text: &str) -> bool {
     let text = text.trim();
     let digits = text
@@ -120,20 +120,27 @@ fn is_byte_size(text: &str) -> bool {
     number.starts_with(|c: char| c.is_ascii_digit())
         && matches!(
             unit.trim().to_ascii_lowercase().as_str(),
-            "b" | "kb" | "mb" | "gb" | "tb" | "kib" | "mib" | "gib"
+            "b" | "k" | "m" | "g" | "kb" | "mb" | "gb" | "tb" | "kib" | "mib" | "gib"
         )
 }
 
+/// Words that mark Chrome's memory-usage hover label, lowercase
+/// (`Memory usage`, `記憶體用量`, `内存占用`, `メモリ使用量`, `메모리 사용량`).
+const MEMORY_LABELS: &[&str] = &["memory", "記憶體", "内存", "メモリ", "메모리"];
+
 /// A tab name without the hover-card suffix Chrome adds while the pointer
 /// rests on a tab (`Docs - Memory usage - 16.7 MB`, `Docs - 記憶體用量 -
-/// 16.7 MB`): a trailing ` - <label> - <size>` is removed in any language.
+/// 16.7 MB`): a trailing ` - <memory label> - <size>` is removed. Both parts
+/// must look like that suffix, so a title such as `Downloads - ubuntu.iso -
+/// 4 GB` is kept as it is.
 pub(crate) fn clean_tab_name(name: &str) -> &str {
     let mut parts = name.rsplitn(3, " - ");
     if let (Some(size), Some(label), Some(rest)) = (parts.next(), parts.next(), parts.next())
         && is_byte_size(size)
-        && !label.trim().is_empty()
         && label.chars().count() <= 40
-        && !label.chars().any(|c| c.is_ascii_digit())
+        && MEMORY_LABELS
+            .iter()
+            .any(|m| label.to_lowercase().contains(m))
         && !rest.trim().is_empty()
     {
         return rest;
@@ -207,8 +214,11 @@ pub(crate) struct Candidate {
     pub minimized: bool,
     /// Window area in physical pixels, on the same basis for every window:
     /// the restored (`GetWindowPlacement`) size when readable, otherwise
-    /// the window rectangle.
+    /// the window rectangle. Used only to find the largest window.
     pub area: i64,
+    /// Area of the window rectangle as shown, for the "tiny" check of
+    /// windows that are not minimized; `None` means the same as `area`.
+    pub visible_area: Option<i64>,
     /// Has an owner window (a dialog, a popup, Blender's Preferences, ...).
     pub owned: bool,
     /// `WS_EX_TOOLWINDOW` (floating palettes, helper windows).
@@ -409,7 +419,7 @@ pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>, hosts: &[u32]) 
                 score -= 30;
                 reasons.push("cloaked (other virtual desktop or suspended)");
             }
-            if c.area < TINY_AREA && !c.minimized {
+            if c.visible_area.unwrap_or(c.area) < TINY_AREA && !c.minimized {
                 score -= 40;
                 reasons.push("tiny");
             }
@@ -430,24 +440,34 @@ pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>, hosts: &[u32]) 
     out
 }
 
-/// Orders `ranked` best score first, then applies the tie rule of SPEC
-/// §23.1: among the candidates within [`AMBIGUOUS_MARGIN`] of the best
-/// score, the one earliest in z-order (most recently used) comes first, so
-/// small bonuses (largest window, minimized) never override recency inside
-/// the margin. Call it again after filtering a ranking.
+/// Whether `s` is in the tie group of `top` (the best score; on equal
+/// scores the stronger hint match): within [`AMBIGUOUS_MARGIN`] and with
+/// the same hint score, so a window that matches the hint less never wins
+/// a tie.
+fn ties_with(top: &Scored, s: &Scored) -> bool {
+    top.score - s.score <= AMBIGUOUS_MARGIN && s.hint == top.hint
+}
+
+/// Orders `ranked` best score first (on equal scores the stronger hint
+/// match), then applies the tie rule of SPEC §23.1: among the candidates
+/// tying with the top one ([`ties_with`]), the one earliest in z-order (most
+/// recently used) comes first, so small bonuses (largest window, minimized)
+/// never override recency inside the margin. Call it again after filtering
+/// a ranking.
 pub(crate) fn break_ties(ranked: &mut Vec<Scored>, candidates: &[Candidate]) {
     ranked.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
+            .then(b.hint.cmp(&a.hint))
             .then(candidates[a.index].z.cmp(&candidates[b.index].z))
     });
-    let Some(best) = ranked.first().map(|s| s.score) else {
+    let Some(top) = ranked.first().cloned() else {
         return;
     };
     let front = ranked
         .iter()
         .enumerate()
-        .filter(|(_, s)| best - s.score <= AMBIGUOUS_MARGIN)
+        .filter(|(_, s)| ties_with(&top, s))
         .min_by_key(|(_, s)| candidates[s.index].z)
         .map(|(i, _)| i);
     if let Some(i) = front
@@ -458,17 +478,13 @@ pub(crate) fn break_ties(ranked: &mut Vec<Scored>, candidates: &[Candidate]) {
     }
 }
 
-/// True when another candidate scored within [`AMBIGUOUS_MARGIN`] of the
-/// best score (the choice was then made by z-order, see [`break_ties`]).
+/// True when another candidate ties with the best one ([`ties_with`]; the
+/// choice was then made by z-order, see [`break_ties`]).
 pub(crate) fn ambiguous(ranked: &[Scored]) -> bool {
-    let Some(best) = ranked.iter().map(|s| s.score).max() else {
+    let Some(top) = ranked.iter().max_by_key(|s| (s.score, s.hint)) else {
         return false;
     };
-    ranked
-        .iter()
-        .filter(|s| best - s.score <= AMBIGUOUS_MARGIN)
-        .count()
-        >= 2
+    ranked.iter().filter(|s| ties_with(top, s)).count() >= 2
 }
 
 #[cfg(test)]
@@ -773,6 +789,72 @@ mod tests {
         assert_eq!(ranked[1].hint, 0);
     }
 
+    /// review-f2a M1: the tie group holds only candidates with the top
+    /// scorer's hint score, so a non-matching foreground window cannot beat
+    /// the only window that matches the hint.
+    #[test]
+    fn tie_group_needs_the_same_hint_score() {
+        let mut front = window("News - Google Chrome", "chrome", 0);
+        front.foreground = true;
+        front.area = 1920 * 1040;
+        let mut a = window("Docs - Google Chrome", "chrome", 1);
+        a.area = 1200 * 800;
+        let mut b = window("Mail - Google Chrome", "chrome", 2);
+        b.area = 1200 * 800;
+        let mut gmail = window("Gmail - Google Chrome", "chrome", 3);
+        gmail.area = 1200 * 800;
+        let candidates = [front, a, b, gmail];
+        let ranked = rank(&candidates, Some("gmail inbox"), &[]);
+        let s: Vec<(usize, i32, i32)> = ranked.iter().map(|s| (s.index, s.score, s.hint)).collect();
+        assert_eq!(ranked[0].index, 3, "the only hint match wins: {s:?}");
+        assert!(ranked[0].hint > 0);
+        assert!(
+            !ambiguous(&ranked),
+            "a different hint score is no tie: {s:?}"
+        );
+        // Equal scores: the hint match comes first, whatever its z-order.
+        let mut equal = vec![
+            Scored {
+                index: 0,
+                score: 30,
+                hint: 0,
+                reasons: Vec::new(),
+                tab: None,
+            },
+            Scored {
+                index: 3,
+                score: 30,
+                hint: 30,
+                reasons: Vec::new(),
+                tab: None,
+            },
+        ];
+        break_ties(&mut equal, &candidates);
+        assert_eq!(equal[0].index, 3);
+    }
+
+    /// review-f2a L2: "tiny" looks at the window as shown; the restored
+    /// size only decides "largest window".
+    #[test]
+    fn tiny_uses_the_visible_rect() {
+        let mut maximized = window("Main", "app", 0);
+        maximized.area = 150 * 100; // restored size
+        maximized.visible_area = Some(2560 * 1400);
+        let mut small = window("Popup", "app", 1);
+        small.visible_area = Some(150 * 100); // restored 1600x900
+        let ranked = rank(&[maximized, small], None, &[]);
+        let reasons = |i: usize| {
+            ranked
+                .iter()
+                .find(|s| s.index == i)
+                .map(|s| s.reasons.clone())
+        };
+        assert!(!reasons(0).unwrap_or_default().contains(&"tiny"));
+        assert!(reasons(1).unwrap_or_default().contains(&"tiny"));
+        assert!(reasons(1).unwrap_or_default().contains(&"largest window"));
+        assert_eq!(ranked[0].index, 0);
+    }
+
     /// live B8: Chrome's hover-card suffix is not part of the tab name.
     #[test]
     fn chrome_hover_suffix_is_removed() {
@@ -783,6 +865,16 @@ mod tests {
         assert_eq!(clean_tab_name("Docs - Memory usage - 512 KB"), "Docs");
         assert_eq!(clean_tab_name("A - B - Memory usage - 1,024MB"), "A - B");
         assert_eq!(clean_tab_name("Docs - Google Docs"), "Docs - Google Docs");
+        // review-f2a L3: only a memory label with a real size is stripped.
+        assert_eq!(
+            clean_tab_name("Downloads - ubuntu.iso - 4 GB"),
+            "Downloads - ubuntu.iso - 4 GB"
+        );
+        assert_eq!(clean_tab_name("Mail - 内存占用 - 3 G"), "Mail");
+        assert_eq!(
+            clean_tab_name("Mail - Memory usage - lots"),
+            "Mail - Memory usage - lots"
+        );
         assert_eq!(
             clean_tab_name("Report - 2024 - 5 MB"),
             "Report - 2024 - 5 MB"

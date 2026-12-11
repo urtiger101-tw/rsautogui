@@ -471,6 +471,7 @@ fn gather(
             foreground: foreground == Some(window.hwnd()),
             minimized,
             area: size_basis(traits.normal_size, (rect.width, rect.height)),
+            visible_area: Some(size_basis(None, (rect.width, rect.height))),
             owned: traits.owned,
             tool: traits.tool,
             cloaked: traits.cloaked,
@@ -484,7 +485,8 @@ fn gather(
 /// The area compared for "largest window", on one basis for minimized and
 /// visible windows alike: the restored (`GetWindowPlacement`) size, or the
 /// window rectangle when the placement is unreadable. (A minimized window's
-/// rectangle is only its icon.)
+/// rectangle is only its icon.) With `None`, the rectangle's area, which
+/// the "tiny" check of visible windows uses.
 fn size_basis(normal: Option<(i32, i32)>, rect: (i32, i32)) -> i64 {
     let (w, h) = normal.unwrap_or(rect);
     i64::from(w.max(0)) * i64::from(h.max(0))
