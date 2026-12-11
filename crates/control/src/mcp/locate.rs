@@ -52,7 +52,11 @@ pub(super) fn call(
         }
         Some(value as f32)
     };
-    if !std::path::Path::new(&a.template).is_absolute() {
+    // Checked before any file access: a UNC or device path would make
+    // Windows contact another host (sending the user's credentials).
+    if !std::path::Path::new(&a.template).is_absolute()
+        || (cfg!(windows) && !crate::desktop::local_drive_path(&a.template))
+    {
         return Err(Error::InvalidArgument(
             "template must be an absolute local image path",
         ));

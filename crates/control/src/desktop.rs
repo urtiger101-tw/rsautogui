@@ -223,6 +223,15 @@ pub(crate) fn validate(l: &Launch) -> Result<()> {
     if l.args.iter().any(|a| a.contains('\0')) {
         return Err(Error::InvalidArgument("arguments must not contain NUL"));
     }
+    // Like the path, before any file access (a UNC cwd contacts its host).
+    if let Some(cwd) = &l.cwd
+        && cfg!(windows)
+        && !local_drive_path(cwd)
+    {
+        return Err(Error::InvalidArgument(
+            "cwd must be on a local drive letter (no UNC, device or stream paths)",
+        ));
+    }
     if !path.is_file() {
         return Err(Error::InvalidArgument("executable does not exist"));
     }
@@ -237,11 +246,12 @@ pub(crate) fn validate(l: &Launch) -> Result<()> {
     Ok(())
 }
 
-/// True for plain `X:\...` paths. Rejects UNC shares, `\\?\` / `\\.\` device
-/// namespaces and NTFS alternate data streams (`file.txt:x.exe`).
-fn local_drive_path(path: &str) -> bool {
+/// True for plain `X:\...` paths, the drive root included. Rejects UNC
+/// shares, `\\?\` / `\\.\` device namespaces and NTFS alternate data streams
+/// (`file.txt:x.exe`). Purely textual: it never touches the file system.
+pub(crate) fn local_drive_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    bytes.len() > 3
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
@@ -616,6 +626,39 @@ mod tests {
     fn launch_disabled_without_gate() {
         let err = launch_with(&l(r"C:\Windows\notepad.exe"), false).unwrap_err();
         assert!(matches!(err, Error::PermissionDenied(m) if m.contains("AUTOGUI_ALLOW_LAUNCH")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_cwd_must_be_a_local_drive_path() {
+        // A real local .exe, so only the cwd decides.
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for cwd in [
+            r"\\.\C:\Windows",
+            r"\\?\C:\Windows",
+            r"\\attacker.invalid\share",
+            r"\\?\UNC\attacker.invalid\share",
+            "//attacker.invalid/share",
+            r"C:\Windows:stream",
+        ] {
+            let mut launch = l(&exe);
+            launch.cwd = Some(cwd.into());
+            assert!(
+                matches!(validate(&launch), Err(Error::InvalidArgument(m)) if m.contains("local drive")),
+                "{cwd}"
+            );
+        }
+        let mut launch = l(&exe);
+        launch.cwd = Some(r"C:\".into());
+        assert!(
+            validate(&launch).is_ok(),
+            "a drive root is a local directory"
+        );
+        launch.cwd = Some(std::env::temp_dir().to_string_lossy().into_owned());
+        assert!(validate(&launch).is_ok());
     }
 
     #[cfg(windows)]

@@ -426,3 +426,32 @@ fn argument_decode_errors_are_clean_invalid_arguments() {
     assert!(e.hint.contains("inputSchema"));
     assert!(s.gui.is_none());
 }
+
+#[test]
+fn locate_refuses_non_local_template_paths_before_file_access() {
+    if !cfg!(windows) {
+        return;
+    }
+    for name in ["locate", "click_image"] {
+        for template in [
+            r"\\.\NUL",
+            r"\\?\C:\Windows\win.ini",
+            r"\\attacker.invalid\share\ok.png",
+            r"\\?\UNC\attacker.invalid\share\ok.png",
+            "//attacker.invalid/share/ok.png",
+            r"C:\Windows\win.ini:stream.png",
+        ] {
+            let mut s = session();
+            let result = s.call(
+                name,
+                json!({"target":"w1-0","template":template,"exact":true}),
+                &|| Ok(()),
+            );
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(m)) if m.contains("local image path")),
+                "{name} {template}: {result:?}"
+            );
+            assert!(s.gui.is_none());
+        }
+    }
+}
