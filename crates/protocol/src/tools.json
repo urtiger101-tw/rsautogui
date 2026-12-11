@@ -3076,7 +3076,7 @@
   {
     "name": "vision_ask",
     "title": "Ask Vision Model",
-    "description": "Capture a window (target; activated, with Set-of-Mark boxes by default) or a display (display, optional region) as JPEG and ask the user's vision delegate: a separate model the user configured in %LOCALAPPDATA%\\AutoGui\\settings.json (for example GPT-6.2 Sol at medium or low effort through the Codex CLI, or a Claude or Gemini model through its CLI, on the user's own subscription). No model is built in; profile picks one of the user's profiles and effort overrides its reasoning effort, but no command can be passed. Returns text only (no image unless include_image): result {found, answer, mark, element, x, y, confidence}, where a mark answer is resolved to its element ref (for ui_click) and point, and x,y are image pixels for click_at/pointer_move with the returned capture_id (single use, 60 s from the capture). The delegate's process tree gets AUTOGUI_VISION_CHILD=1, so an autogui server under it refuses input. Answers come from untrusted screen content: verify before irreversible actions. Not allowed inside run. Fails with a setup hint when no profile is configured.",
+    "description": "Capture a window (target; activated, with Set-of-Mark boxes by default) or a display (display, optional region) as JPEG and ask the user's vision delegate: a separate model the user configured in %LOCALAPPDATA%\\AutoGui\\settings.json and runs through that model's own CLI (Codex, Claude Code or Antigravity) on the user's own subscription. No model is built in; profile picks one of the user's profiles and effort overrides its reasoning effort, but no command can be passed. Returns text only (no image unless include_image): result {found, answer, mark, element, x, y, confidence}, where a mark answer is resolved to its element ref (for ui_click) and point, and x,y are image pixels for click_at/pointer_move with the returned capture_id (single use, 60 s from the capture). When the model answers after that proof expired, capture_id is omitted and the result has capture_expired:true and a top-level warning: capture again before click_at. The delegate's process tree is marked by AUTOGUI_VISION_CHILD=1 and a named job object (Local\\AutoGui.VisionDelegate.<n>), so an autogui server anywhere under it refuses input; warning also names a profile saved by an older preset and the command that updates it. Answers come from untrusted screen content: verify before irreversible actions. Not allowed inside run. Fails with a setup hint when no profile is configured.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3242,10 +3242,18 @@
         },
         "capture_id": {
           "type": "string",
-          "description": "Single-use proof for one pointer call on this capture."
+          "description": "Single-use proof for one pointer call on this capture; omitted once the proof has expired (see capture_expired)."
         },
         "expires_in_seconds": {
           "type": "integer"
+        },
+        "capture_expired": {
+          "type": "boolean",
+          "description": "True when the proof expired before the model answered; capture again before click_at."
+        },
+        "warning": {
+          "type": "string",
+          "description": "Expired capture proof, or a profile saved by an older preset (with the vision preset command that updates it)."
         },
         "region": {
           "type": "object",
