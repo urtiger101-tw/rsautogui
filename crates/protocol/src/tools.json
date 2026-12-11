@@ -1099,7 +1099,7 @@
   {
     "name": "click_at",
     "title": "Click at Captured Point",
-    "description": "Send a real click (left/right/middle, 1-3 clicks) at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display). Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
+    "description": "Send a real click (left/right/middle, 1-3 clicks) at an observed image point using a single-use proof from capture (pass target) or display_capture (pass display), within 60 s; coordinates are relative to the captured image. Checks the proof binding, freshness, display, cursor, cancellation and exact pixels in a clipped 32x32 patch before input; window proofs also check target identity, foreground and bounds. Does not activate a lost-focus window. Every attempt consumes the proof. Hover/animation changes may require a fresh capture with the cursor positioned. Changes outside the patch and changes after the final check are not detected. Capture again to verify the result.",
     "inputSchema": {
       "type": "object",
       "properties": {

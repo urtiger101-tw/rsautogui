@@ -69,10 +69,10 @@ A/B 前兩輪（第三輪受其他程序干擾，未採用）的範圍；兩個�
 
 | 檔案 | 大小 |
 |---|---:|
-| `autogui-control.exe` | 約 778 KiB |
-| `autogui_runtime.dll` | 約 3,323 KiB |
+| `autogui-control.exe` | 約 774 KiB |
+| `autogui_runtime.dll` | 約 3,319 KiB |
 
-（release 建置；0.2.0 文件記載的 DLL 為 5,560 KiB，該數字已過時。）
+（release 建置，取自 bench-run1 的量測；0.2.0 文件記載的 DLL 為 5,560 KiB，該數字已過時。）
 
 ## 重現
 
