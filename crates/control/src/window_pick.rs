@@ -56,6 +56,10 @@ pub(crate) fn startup_keys(process: Option<&str>) -> Option<&'static [&'static s
 /// Executables whose windows hold tabs worth searching through UI Automation.
 const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"];
 
+/// Non-browser executables whose windows expose tabs as UI Automation
+/// `TabItem`s (Windows 11 Notepad).
+const TABBED_APPS: &[&str] = &["notepad"];
+
 /// Lowercase executable base name without directory or `.exe`.
 pub(crate) fn exe_base(path: &str) -> String {
     let name = path
@@ -95,9 +99,97 @@ pub(crate) fn process_in(process: &str, wanted: &[String]) -> bool {
     })
 }
 
-/// Whether windows of this executable have tabs to search.
+/// Whether this executable is a web browser.
 pub(crate) fn is_browser(process: Option<&str>) -> bool {
     process.is_some_and(|p| BROWSERS.contains(&exe_base(p).as_str()))
+}
+
+/// Whether windows of this executable have tabs to search (browsers and
+/// Windows 11 Notepad).
+pub(crate) fn has_tabs(process: Option<&str>) -> bool {
+    is_browser(process) || process.is_some_and(|p| TABBED_APPS.contains(&exe_base(p).as_str()))
+}
+
+/// Whether `text` is a byte size such as `16.7 MB`, `512KB` or `1,024 kB`.
+fn is_byte_size(text: &str) -> bool {
+    let text = text.trim();
+    let digits = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && matches!(
+            unit.trim().to_ascii_lowercase().as_str(),
+            "b" | "kb" | "mb" | "gb" | "tb" | "kib" | "mib" | "gib"
+        )
+}
+
+/// A tab name without the hover-card suffix Chrome adds while the pointer
+/// rests on a tab (`Docs - Memory usage - 16.7 MB`, `Docs - 記憶體用量 -
+/// 16.7 MB`): a trailing ` - <label> - <size>` is removed in any language.
+pub(crate) fn clean_tab_name(name: &str) -> &str {
+    let mut parts = name.rsplitn(3, " - ");
+    if let (Some(size), Some(label), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        && is_byte_size(size)
+        && !label.trim().is_empty()
+        && label.chars().count() <= 40
+        && !label.chars().any(|c| c.is_ascii_digit())
+        && !rest.trim().is_empty()
+    {
+        return rest;
+    }
+    name
+}
+
+/// Shell and system processes that start almost everything: the walk up
+/// from this server stops there, so File Explorer or the desktop never
+/// counts as "the agent's own terminal".
+const SHELL_PROCESSES: &[&str] = &[
+    "explorer",
+    "svchost",
+    "sihost",
+    "services",
+    "wininit",
+    "winlogon",
+    "userinit",
+    "csrss",
+    "smss",
+    "system",
+    "runtimebroker",
+];
+
+/// Ancestors followed at most.
+const MAX_HOST_CHAIN: usize = 16;
+
+/// The process ids of `start` and its ancestors (agent CLI, shell, terminal),
+/// stopping at the desktop shell or system processes, at a parent that no
+/// longer runs, and at a parent younger than its child (a reused pid).
+/// `entry(pid)` gives `(parent pid, executable name)`, `created(pid)` the
+/// process creation time; both return `None` when unreadable.
+pub(crate) fn host_chain(
+    start: u32,
+    entry: &dyn Fn(u32) -> Option<(u32, String)>,
+    created: &dyn Fn(u32) -> Option<u64>,
+) -> Vec<u32> {
+    let mut chain = vec![start];
+    let mut pid = start;
+    while chain.len() < MAX_HOST_CHAIN {
+        let Some((parent, _)) = entry(pid) else { break };
+        if parent == 0 || chain.contains(&parent) {
+            break;
+        }
+        let Some((_, exe)) = entry(parent) else { break };
+        if SHELL_PROCESSES.contains(&exe_base(&exe).as_str()) {
+            break;
+        }
+        match (created(parent), created(pid)) {
+            (Some(p), Some(c)) if p <= c => {}
+            _ => break,
+        }
+        chain.push(parent);
+        pid = parent;
+    }
+    chain
 }
 
 /// What is known about one candidate window.
@@ -106,12 +198,16 @@ pub(crate) struct Candidate {
     pub title: String,
     /// Executable path or name, when readable.
     pub process: Option<String>,
+    /// Owning process id, when readable.
+    pub pid: Option<u32>,
     /// Position in the top-to-bottom z-order (0 = topmost); the most
     /// recently used windows come first.
     pub z: usize,
     pub foreground: bool,
     pub minimized: bool,
-    /// Window area in physical pixels.
+    /// Window area in physical pixels, on the same basis for every window:
+    /// the restored (`GetWindowPlacement`) size when readable, otherwise
+    /// the window rectangle.
     pub area: i64,
     /// Has an owner window (a dialog, a popup, Blender's Preferences, ...).
     pub owned: bool,
@@ -119,7 +215,7 @@ pub(crate) struct Candidate {
     pub tool: bool,
     /// DWM-cloaked: on another virtual desktop or a suspended app.
     pub cloaked: bool,
-    /// Browser tab names read through UI Automation (empty when not read).
+    /// Tab names read through UI Automation (empty when not read).
     pub tabs: Vec<String>,
 }
 
@@ -129,6 +225,8 @@ pub(crate) struct Scored {
     /// Index into the candidate slice.
     pub index: usize,
     pub score: i32,
+    /// The part of `score` earned by the hint (title or tab); 0 = no match.
+    pub hint: i32,
     pub reasons: Vec<&'static str>,
     /// Index into the candidate's `tabs` when a tab name matched the hint
     /// better than the title.
@@ -139,6 +237,66 @@ pub(crate) struct Scored {
 const TINY_AREA: i64 = 200 * 120;
 /// Two scores this close mean the choice is a guess.
 pub(crate) const AMBIGUOUS_MARGIN: i32 = 5;
+/// A window of the process chain running this server (the agent's own
+/// terminal or host app). Larger than every other bonus difference between
+/// two ordinary windows plus the margin, so such a window ranks below any
+/// other untool, uncloaked, non-tiny window of equal hint strength.
+const HOST_PENALTY: i32 = 40;
+/// Reason given for [`HOST_PENALTY`].
+pub(crate) const HOST_REASON: &str = "agent's own terminal or host app";
+
+/// File extensions and title boilerplate: hint words that would match
+/// almost every title (`txt` in every `*.txt - Notepad`) and so earn no
+/// partial credit. The whole hint still matches as a substring.
+const COMMON_WORDS: &[&str] = &[
+    "txt",
+    "md",
+    "log",
+    "json",
+    "xml",
+    "csv",
+    "pdf",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "bmp",
+    "svg",
+    "webp",
+    "html",
+    "htm",
+    "ini",
+    "cfg",
+    "toml",
+    "yaml",
+    "yml",
+    "rs",
+    "py",
+    "js",
+    "ts",
+    "cpp",
+    "cs",
+    "exe",
+    "zip",
+    "the",
+    "and",
+    "google",
+    "chrome",
+    "microsoft",
+    "edge",
+    "mozilla",
+    "firefox",
+    "notepad",
+    "記事本",
+    "window",
+    "視窗",
+];
 
 fn tokens(text: &str) -> Vec<String> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '-' | '|' | '—' | ',' | ':'))
@@ -147,8 +305,16 @@ fn tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a hint word says something about which window is meant.
+fn distinctive(word: &str) -> bool {
+    let bare = word.trim_start_matches(['.', '*']);
+    bare.chars().count() >= 2 && !COMMON_WORDS.contains(&bare)
+}
+
 /// How well `text` matches `hint`: 100 for the whole hint (case-insensitive),
-/// otherwise up to `partial` for the share of hint words found.
+/// otherwise up to `partial` for the share of distinctive hint words found
+/// (file extensions and title boilerplate such as `txt` or `chrome` are
+/// not counted; a hint made only of them earns no partial credit).
 pub(crate) fn hint_score(text: &str, hint: &str, partial: i32) -> i32 {
     let text = text.to_lowercase();
     let hint = hint.trim().to_lowercase();
@@ -158,7 +324,10 @@ pub(crate) fn hint_score(text: &str, hint: &str, partial: i32) -> i32 {
     if text.contains(&hint) {
         return 100;
     }
-    let words = tokens(&hint);
+    let words: Vec<String> = tokens(&hint)
+        .into_iter()
+        .filter(|w| distinctive(w))
+        .collect();
     if words.is_empty() {
         return 0;
     }
@@ -166,8 +335,11 @@ pub(crate) fn hint_score(text: &str, hint: &str, partial: i32) -> i32 {
     (partial * found as i32) / words.len() as i32
 }
 
-/// Scores every candidate and returns them best first. Ties keep z-order.
-pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>) -> Vec<Scored> {
+/// Scores every candidate and returns them best first (see [`break_ties`]).
+/// `hosts` are the process ids of the chain running this server
+/// ([`host_chain`]); their windows get no foreground bonus and
+/// [`HOST_PENALTY`].
+pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>, hosts: &[u32]) -> Vec<Scored> {
     let hint = hint.map(str::trim).filter(|h| !h.is_empty());
     let largest = candidates.iter().map(|c| c.area).max().unwrap_or(0);
     let mut by_z: Vec<usize> = (0..candidates.len()).collect();
@@ -177,6 +349,7 @@ pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>) -> Vec<Scored> 
         .enumerate()
         .map(|(index, c)| {
             let mut score = 0;
+            let mut hint_part = 0;
             let mut reasons = Vec::new();
             let mut tab = None;
             if let Some(hint) = hint {
@@ -189,22 +362,24 @@ pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>) -> Vec<Scored> 
                     .max_by_key(|&(i, s)| (s, std::cmp::Reverse(i)));
                 match best_tab {
                     Some((i, s)) if s > title => {
-                        score += s;
+                        hint_part = s;
                         tab = Some(i);
                         reasons.push("hint matches a tab");
                     }
                     _ if title >= 100 => {
-                        score += title;
+                        hint_part = title;
                         reasons.push("hint in title");
                     }
                     _ if title > 0 => {
-                        score += title;
+                        hint_part = title;
                         reasons.push("some hint words in title");
                     }
                     _ => {}
                 }
+                score += hint_part;
             }
-            if c.foreground {
+            let host = c.pid.is_some_and(|pid| hosts.contains(&pid));
+            if c.foreground && !host {
                 score += 15;
                 reasons.push("foreground");
             }
@@ -238,25 +413,62 @@ pub(crate) fn rank(candidates: &[Candidate], hint: Option<&str>) -> Vec<Scored> 
                 score -= 40;
                 reasons.push("tiny");
             }
+            if host {
+                score -= HOST_PENALTY;
+                reasons.push(HOST_REASON);
+            }
             Scored {
                 index,
                 score,
+                hint: hint_part,
                 reasons,
                 tab,
             }
         })
         .collect();
-    out.sort_by(|a, b| {
+    break_ties(&mut out, candidates);
+    out
+}
+
+/// Orders `ranked` best score first, then applies the tie rule of SPEC
+/// §23.1: among the candidates within [`AMBIGUOUS_MARGIN`] of the best
+/// score, the one earliest in z-order (most recently used) comes first, so
+/// small bonuses (largest window, minimized) never override recency inside
+/// the margin. Call it again after filtering a ranking.
+pub(crate) fn break_ties(ranked: &mut Vec<Scored>, candidates: &[Candidate]) {
+    ranked.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then(candidates[a.index].z.cmp(&candidates[b.index].z))
     });
-    out
+    let Some(best) = ranked.first().map(|s| s.score) else {
+        return;
+    };
+    let front = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| best - s.score <= AMBIGUOUS_MARGIN)
+        .min_by_key(|(_, s)| candidates[s.index].z)
+        .map(|(i, _)| i);
+    if let Some(i) = front
+        && i > 0
+    {
+        let chosen = ranked.remove(i);
+        ranked.insert(0, chosen);
+    }
 }
 
-/// True when the best two scores are within [`AMBIGUOUS_MARGIN`].
+/// True when another candidate scored within [`AMBIGUOUS_MARGIN`] of the
+/// best score (the choice was then made by z-order, see [`break_ties`]).
 pub(crate) fn ambiguous(ranked: &[Scored]) -> bool {
-    matches!(ranked, [first, second, ..] if first.score - second.score <= AMBIGUOUS_MARGIN)
+    let Some(best) = ranked.iter().map(|s| s.score).max() else {
+        return false;
+    };
+    ranked
+        .iter()
+        .filter(|s| best - s.score <= AMBIGUOUS_MARGIN)
+        .count()
+        >= 2
 }
 
 #[cfg(test)]
@@ -345,7 +557,7 @@ mod tests {
             window("Docs - Google Chrome", "chrome", 3),
             window("Mail - Google Chrome", "chrome", 1),
         ];
-        let ranked = rank(&candidates, None);
+        let ranked = rank(&candidates, None, &[]);
         assert_eq!(ranked[0].index, 1);
         assert!(ambiguous(&ranked), "no hint: a z-order guess");
     }
@@ -355,7 +567,7 @@ mod tests {
         let mut front = window("Docs - Google Chrome", "chrome", 0);
         front.foreground = true;
         let candidates = vec![front, window("Gmail - Google Chrome", "chrome", 5)];
-        let ranked = rank(&candidates, Some("gmail"));
+        let ranked = rank(&candidates, Some("gmail"), &[]);
         assert_eq!(ranked[0].index, 1);
         assert!(ranked[0].reasons.contains(&"hint in title"));
         assert!(!ambiguous(&ranked));
@@ -366,7 +578,7 @@ mod tests {
         let mut other = window("Docs - Google Chrome", "chrome", 2);
         other.tabs = vec!["Docs".into(), "YouTube Studio".into()];
         let candidates = vec![window("News - Google Chrome", "chrome", 0), other];
-        let ranked = rank(&candidates, Some("youtube studio"));
+        let ranked = rank(&candidates, Some("youtube studio"), &[]);
         assert_eq!(ranked[0].index, 1);
         assert_eq!(ranked[0].tab, Some(1));
         assert!(ranked[0].reasons.contains(&"hint matches a tab"));
@@ -376,7 +588,7 @@ mod tests {
     fn title_wins_over_an_equal_tab_match() {
         let mut c = window("Gmail - Google Chrome", "chrome", 0);
         c.tabs = vec!["Gmail".into()];
-        let ranked = rank(&[c], Some("gmail"));
+        let ranked = rank(&[c], Some("gmail"), &[]);
         assert_eq!(ranked[0].tab, None, "the active tab is already shown");
     }
 
@@ -389,7 +601,7 @@ mod tests {
         main.area = 2560 * 1400;
         let mut tool = window("Blender", "blender", 2);
         tool.tool = true;
-        let ranked = rank(&[prefs, main, tool], None);
+        let ranked = rank(&[prefs, main, tool], None, &[]);
         assert_eq!(ranked[0].index, 1);
         assert_eq!(ranked.last().map(|s| s.index), Some(2));
     }
@@ -404,7 +616,7 @@ mod tests {
         minimized.minimized = true;
         minimized.area = 100 * 50; // minimized rects are tiny; not penalised twice
         let normal = window("Docs", "chrome", 3);
-        let ranked = rank(&[cloaked, tiny, minimized, normal], None);
+        let ranked = rank(&[cloaked, tiny, minimized, normal], None, &[]);
         assert_eq!(ranked[0].index, 3);
         let tiny_score = ranked.iter().find(|s| s.index == 1).map(|s| s.score);
         let min_score = ranked.iter().find(|s| s.index == 2).map(|s| s.score);
@@ -414,7 +626,182 @@ mod tests {
     #[test]
     fn ambiguity_needs_two_close_scores() {
         assert!(!ambiguous(&[]));
-        let one = rank(&[window("a", "x", 0)], None);
+        let one = rank(&[window("a", "x", 0)], None, &[]);
         assert!(!ambiguous(&one));
+    }
+
+    /// review-a M2 (SPEC §23.1: a tie keeps the window earlier in z-order):
+    /// the "largest window" bonus must not override recency in the margin.
+    #[test]
+    fn tie_keeps_the_most_recent_window_over_a_larger_one() {
+        let mut recent = window("Mail - Google Chrome", "chrome", 0);
+        recent.area = 1200 * 800;
+        let mut older_max = window("Docs - Google Chrome", "chrome", 1);
+        older_max.area = 1920 * 1040;
+        let ranked = rank(&[recent, older_max], None, &[]);
+        assert!(ambiguous(&ranked));
+        assert_eq!(ranked[0].index, 0, "z-order front wins on a tie");
+        assert!(ranked[0].score < ranked[1].score, "won by the tie rule");
+        // review-a: app:"explorer" with one File Explorer window open; the
+        // desktop-sized Program Manager behind it must not win on size.
+        let explorer = Candidate {
+            area: 1200 * 800,
+            ..window("Downloads - File Explorer", "explorer", 0)
+        };
+        let progman = Candidate {
+            area: 2560 * 1440,
+            ..window("Program Manager", "explorer", 1)
+        };
+        assert_eq!(rank(&[explorer, progman], None, &[])[0].index, 0);
+    }
+
+    /// The tie group is measured from the best score, not from the winner.
+    #[test]
+    fn ambiguity_is_measured_from_the_best_score() {
+        let mut recent = window("a", "x", 0);
+        recent.area = 1200 * 800;
+        recent.minimized = true;
+        let mut big = window("b", "x", 1);
+        big.area = 1920 * 1040;
+        let ranked = rank(&[recent, big], None, &[]);
+        // recent: 10 - 5 = 5; big: 8 + 5 = 13 -> 8 apart, no tie.
+        assert!(!ambiguous(&ranked));
+        assert_eq!(ranked[0].index, 1);
+        let mut filtered = ranked.clone();
+        filtered.retain(|s| s.index == 1);
+        break_ties(&mut filtered, &[window("a", "x", 0), window("b", "x", 1)]);
+        assert_eq!(filtered[0].index, 1);
+    }
+
+    /// review-a L1: the agent's own terminal, foreground and with the hint
+    /// echoed in its title, must not beat the window that shows the hint.
+    #[test]
+    fn agent_terminal_loses_to_an_equal_hint_match() {
+        let mut term = window("Open Gmail and summarise inbox", "windowsterminal", 0);
+        term.foreground = true;
+        term.pid = Some(42);
+        let mut chrome = window("Inbox - Gmail - Google Chrome", "chrome", 1);
+        chrome.pid = Some(7);
+        let ranked = rank(&[term.clone(), chrome.clone()], Some("gmail"), &[1, 42]);
+        assert_eq!(ranked[0].index, 1, "browser should win");
+        assert!(!ambiguous(&ranked), "not a close call");
+        let host = ranked.iter().find(|s| s.index == 0).expect("terminal");
+        assert!(host.reasons.contains(&HOST_REASON));
+        assert!(!host.reasons.contains(&"foreground"));
+        // Without the host set the terminal still wins (the old behaviour).
+        assert_eq!(rank(&[term, chrome], Some("gmail"), &[])[0].index, 0);
+    }
+
+    /// The host window ranks below the worst ordinary window of equal hint
+    /// strength (minimized, owned, far back in z-order), and still wins when
+    /// it is the only candidate.
+    #[test]
+    fn host_penalty_outweighs_ordinary_bonuses() {
+        let mut host = window("Gmail notes", "windowsterminal", 0);
+        host.foreground = true;
+        host.pid = Some(9);
+        host.area = 4000 * 3000;
+        let mut others: Vec<Candidate> = (1..7)
+            .map(|z| window(&format!("Gmail {z}"), "chrome", z))
+            .collect();
+        others[5].minimized = true;
+        others[5].owned = true;
+        let mut all = vec![host.clone()];
+        all.extend(others);
+        let ranked = rank(&all, Some("gmail"), &[9]);
+        assert_eq!(ranked.last().map(|s| s.index), Some(0));
+        let worst_other = ranked.iter().find(|s| s.index == 6).map(|s| s.score);
+        let host_score = ranked.iter().find(|s| s.index == 0).map(|s| s.score);
+        assert!(
+            worst_other
+                .zip(host_score)
+                .is_some_and(|(o, h)| o - h > AMBIGUOUS_MARGIN)
+        );
+        assert_eq!(rank(&[host], Some("gmail"), &[9])[0].index, 0);
+    }
+
+    #[test]
+    fn host_chain_walks_up_to_the_shell() {
+        // 10 server <- 20 claude <- 30 pwsh <- 40 WindowsTerminal <- 50 explorer
+        let table = |pid: u32| match pid {
+            10 => Some((20, "autogui-control.exe".to_owned())),
+            20 => Some((30, "claude.exe".to_owned())),
+            30 => Some((40, "pwsh.exe".to_owned())),
+            40 => Some((50, "WindowsTerminal.exe".to_owned())),
+            50 => Some((4, "C:\\Windows\\explorer.exe".to_owned())),
+            _ => None,
+        };
+        let born = |pid: u32| Some(u64::from(100 - pid));
+        assert_eq!(host_chain(10, &table, &born), [10, 20, 30, 40]);
+        // A parent that exited ends the chain.
+        let gone = |pid: u32| if pid == 30 { None } else { table(pid) };
+        assert_eq!(host_chain(10, &gone, &born), [10, 20]);
+        // A parent younger than its child holds a reused pid.
+        let reused = |pid: u32| if pid == 30 { Some(99) } else { born(pid) };
+        assert_eq!(host_chain(10, &table, &reused), [10, 20]);
+        // Unreadable creation times end the chain; loops are cut.
+        assert_eq!(host_chain(10, &table, &|_| None), [10]);
+        let looped = |pid: u32| Some((if pid == 10 { 20 } else { 10 }, "x.exe".to_owned()));
+        assert_eq!(host_chain(10, &looped, &|_| Some(1)), [10, 20]);
+    }
+
+    /// live B5: a hint word that is only a file extension (or title
+    /// boilerplate) gives no partial credit to every title.
+    #[test]
+    fn extension_words_earn_no_partial_credit() {
+        assert_eq!(hint_score("測試視窗.txt - 記事本", "beta txt", 60), 0);
+        assert_eq!(hint_score("beta.txt - 記事本", "beta txt", 60), 60);
+        assert_eq!(hint_score("notes.md - Notepad", ".txt notes", 60), 60);
+        assert_eq!(hint_score("a.txt - Notepad", "txt notepad", 60), 0);
+        assert_eq!(hint_score("a.txt - Notepad", "txt", 60), 100, "whole hint");
+        let candidates = vec![
+            window("測試視窗.txt - 記事本", "notepad", 0),
+            window("beta.txt - 記事本", "notepad", 1),
+        ];
+        let ranked = rank(&candidates, Some("beta txt"), &[]);
+        assert_eq!(ranked[0].index, 1);
+        assert_eq!(ranked[1].hint, 0);
+        assert!(!ambiguous(&ranked));
+    }
+
+    #[test]
+    fn hint_part_is_reported() {
+        let mut tabbed = window("News", "chrome", 0);
+        tabbed.tabs = vec!["Gmail".into()];
+        let ranked = rank(&[tabbed, window("Other", "chrome", 1)], Some("gmail"), &[]);
+        assert_eq!(ranked[0].hint, 80);
+        assert_eq!(ranked[1].hint, 0);
+    }
+
+    /// live B8: Chrome's hover-card suffix is not part of the tab name.
+    #[test]
+    fn chrome_hover_suffix_is_removed() {
+        assert_eq!(
+            clean_tab_name("AutoGui Tab One - 記憶體用量 - 16.7 MB"),
+            "AutoGui Tab One"
+        );
+        assert_eq!(clean_tab_name("Docs - Memory usage - 512 KB"), "Docs");
+        assert_eq!(clean_tab_name("A - B - Memory usage - 1,024MB"), "A - B");
+        assert_eq!(clean_tab_name("Docs - Google Docs"), "Docs - Google Docs");
+        assert_eq!(
+            clean_tab_name("Report - 2024 - 5 MB"),
+            "Report - 2024 - 5 MB"
+        );
+        assert_eq!(
+            clean_tab_name(" - Memory usage - 5 MB"),
+            " - Memory usage - 5 MB"
+        );
+        assert_eq!(clean_tab_name("Size - 5 apples"), "Size - 5 apples");
+    }
+
+    /// live B7: Windows 11 Notepad tabs are searched like browser tabs.
+    #[test]
+    fn notepad_and_browsers_have_tabs() {
+        assert!(has_tabs(Some(
+            "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_11\\Notepad\\Notepad.exe"
+        )));
+        assert!(has_tabs(Some("chrome.exe")));
+        assert!(!has_tabs(Some("blender.exe")) && !has_tabs(None));
+        assert!(!is_browser(Some("notepad.exe")));
     }
 }

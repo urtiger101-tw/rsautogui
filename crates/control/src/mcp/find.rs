@@ -2,10 +2,12 @@
 //! Blender, ...), choose automatically when several match, and switch to it.
 //!
 //! Candidates are scored by `window_pick::rank` (hint in the title or in a
-//! browser tab, foreground, z-order recency, main window vs. popup, cloaked
-//! or tiny). Browser tabs are read through UI Automation only when no title
-//! carries the hint. With `ask_model`, a tie is settled by the user's vision
-//! delegate from the text list alone (no screenshot is taken or sent).
+//! browser or Notepad tab, foreground, z-order recency, main window vs.
+//! popup, cloaked or tiny, the agent's own terminal last). Tabs are read
+//! through UI Automation only when no title carries the hint. With a hint,
+//! only a window that matches it is activated. With `ask_model`, a tie is
+//! settled by the user's vision delegate from the text list alone (no
+//! screenshot is taken or sent).
 use super::session::{Session, decode, text};
 use crate::desktop;
 use crate::vision;
@@ -46,9 +48,11 @@ const POLL: Duration = Duration::from_millis(150);
 /// Most candidates considered (by z-order) and returned.
 const MAX_CANDIDATES: usize = 64;
 const MAX_RETURNED: usize = 10;
-/// Browser windows whose tabs are read, and the time each may take.
+/// Browser or Notepad windows whose tabs are read, and the time each may take.
 const MAX_TAB_WINDOWS: usize = 6;
 const TAB_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a selected tab may take to rename its window.
+const TITLE_SETTLE: Duration = Duration::from_millis(1000);
 
 fn too_long(value: &Option<String>, max: usize) -> bool {
     value.as_ref().is_some_and(|v| v.chars().count() > max)
@@ -122,39 +126,37 @@ pub(super) fn call(
             break found;
         }
         if started.elapsed() >= wait {
-            return Err(not_open(app.as_deref(), title.as_deref()));
+            return Err(not_found(not_open(
+                app.as_deref(),
+                title.as_deref(),
+                desktop::launch_allowed(),
+            )));
         }
         std::thread::sleep(POLL.min(wait.saturating_sub(started.elapsed())));
     };
     let mut notes = Vec::new();
+    let search_tabs = a.search_tabs.unwrap_or(true);
+    let mut raw_tabs = vec![Vec::new(); candidates.len()];
+    let mut tabs_read = false;
     if let Some(hint) = hint.as_deref()
-        && a.search_tabs.unwrap_or(true)
+        && search_tabs
         && !candidates
             .iter()
             .any(|c| window_pick::hint_score(&c.title, hint, 60) >= 100)
     {
-        read_tabs(&windows, &mut candidates, check, &mut notes)?;
+        tabs_read = read_tabs(&windows, &mut candidates, &mut raw_tabs, check, &mut notes)?;
     }
-    let mut ranked = window_pick::rank(&candidates, hint.as_deref());
+    let mut ranked = window_pick::rank(&candidates, hint.as_deref(), &host::pids());
     if hint.is_some() && app.is_none() && title.is_none() {
         // A hint alone must actually match something.
-        ranked.retain(|s| {
-            s.reasons
-                .iter()
-                .any(|r| r.starts_with("hint") || r.contains("hint words"))
-        });
+        ranked.retain(|s| s.hint > 0);
         if ranked.is_empty() {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no window title or browser tab contains the hint; add app, or check windows_list",
+            return Err(not_found(format!(
+                "{}; add app, or check windows_list",
+                no_match(None, tabs_read, search_tabs)
             )));
         }
-    } else if let Some(hint) = hint.as_deref()
-        && !ranked[0].reasons.iter().any(|r| r.contains("hint"))
-    {
-        notes.push(format!(
-            "no title or tab contains '{hint}'; chose by recency and window type"
-        ));
+        window_pick::break_ties(&mut ranked, &candidates);
     }
     let ambiguous = window_pick::ambiguous(&ranked);
     let mut decided_by = if ambiguous {
@@ -181,12 +183,20 @@ pub(super) fn call(
             Ok((None, reason)) => {
                 model = json!({"choice":null,"reason":reason,"profile":vision::describe(resolved)});
             }
-            Err(e @ Error::Stopped) => return Err(e),
-            Err(e) if super::errors::report(&e).code == autogui_protocol::ErrorCode::Cancelled => {
-                return Err(e);
-            }
+            Err(e) if is_fatal(&e) => return Err(e),
             Err(e) => model = json!({"error":e.to_string(),"profile":vision::describe(resolved)}),
         }
+    }
+    // With a hint, only a window that matches it is switched to (SPEC §23.1).
+    let hint_matched = hint.as_ref().map(|_| ranked[0].hint > 0);
+    let activate = a.activate.unwrap_or(true) && hint_matched != Some(false);
+    if let (Some(hint), Some(false)) = (hint.as_deref(), hint_matched) {
+        notes.push(no_match_note(
+            hint,
+            tabs_read,
+            search_tabs,
+            a.activate.unwrap_or(true),
+        ));
     }
     ranked.truncate(MAX_RETURNED);
     // Targets follow the ranking: the chosen window is the first one.
@@ -199,7 +209,6 @@ pub(super) fn call(
     let best = &ranked[0];
     let mut chosen = detail_for(best).ok_or(Error::WindowNotFound)?;
     let window = windows[best.index].clone();
-    let activate = a.activate.unwrap_or(true);
     let mut tab = Value::Null;
     let mut startup = Value::Null;
     if activate {
@@ -214,9 +223,16 @@ pub(super) fn call(
         let name = candidates[best.index].tabs[i].clone();
         let selected = if activate && a.select_tab.unwrap_or(true) {
             check()?;
-            match select_tab(&window, &name, check) {
-                Ok(()) => json!(true),
-                Err(e @ Error::Stopped) => return Err(e),
+            let raw = raw_tabs[best.index]
+                .get(i)
+                .map_or(name.as_str(), String::as_str);
+            match select_tab(&window, &[name.as_str(), raw], check) {
+                Ok(()) => {
+                    // The window takes the selected tab's title a moment later.
+                    settle_title(&window, &candidates[best.index].title, check)?;
+                    json!(true)
+                }
+                Err(e) if is_fatal(&e) => return Err(e),
                 Err(e) => {
                     notes.push(format!("could not select the tab: {e}"));
                     json!(false)
@@ -233,7 +249,7 @@ pub(super) fn call(
             chosen[key] = info[key].clone();
         }
     }
-    let list: Vec<Value> = ranked
+    let mut list: Vec<Value> = ranked
         .iter()
         .filter_map(|s| {
             detail_for(s).map(|d| {
@@ -242,6 +258,11 @@ pub(super) fn call(
             })
         })
         .collect();
+    if let Some(first) = list.first_mut()
+        && first["target"] == chosen["target"]
+    {
+        first["title"] = chosen["title"].clone();
+    }
     Ok(text(json!({
         "target": chosen["target"],
         "window": chosen,
@@ -250,6 +271,7 @@ pub(super) fn call(
         "ambiguous": ambiguous,
         "decided_by": decided_by,
         "model": model,
+        "hint_matched": hint_matched,
         "tab": tab,
         "startup_dismissed": startup,
         "activated": activate,
@@ -313,18 +335,71 @@ fn dismiss_startup(
     Ok(json!({"keys":keys,"process_age_ms":(age + settle).as_millis() as u64}))
 }
 
-/// "Nothing open" as a `not_found` error the agent can act on.
-fn not_open(app: Option<&str>, title: Option<&str>) -> Error {
+/// Stops and cancellations end the call; other failures only add a note.
+fn is_fatal(error: &Error) -> bool {
+    matches!(error, Error::Stopped)
+        || super::errors::report(error).code == autogui_protocol::ErrorCode::Cancelled
+}
+
+/// A `not_found` error with `message` as its whole text.
+fn not_found(message: String) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, message))
+}
+
+/// "Nothing open": suggests app_launch only when this server may launch apps.
+fn not_open(app: Option<&str>, title: Option<&str>, launch_allowed: bool) -> String {
     let what = match (app, title) {
         (Some(a), Some(t)) => format!("no open window of '{a}' has '{t}' in its title"),
         (Some(a), None) => format!("no open window of '{a}'"),
         (None, Some(t)) => format!("no open window has '{t}' in its title"),
         (None, None) => "no open window matches".to_owned(),
     };
-    Error::Io(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        format!("{what}; start the app (app_launch) or check windows_list"),
-    ))
+    if launch_allowed {
+        format!("{what}; start the app (app_launch) or check windows_list")
+    } else {
+        format!("{what}; ask the user to open it, or check windows_list")
+    }
+}
+
+/// What was searched for the hint, stated without claiming tabs were read
+/// when they were not.
+fn no_match(hint: Option<&str>, tabs_read: bool, search_tabs: bool) -> String {
+    let what = hint.map_or_else(|| "the hint".to_owned(), |h| format!("'{h}'"));
+    if tabs_read {
+        format!("no window title or tab name contains {what}")
+    } else if !search_tabs {
+        format!("no window title contains {what} (search_tabs is false)")
+    } else {
+        format!(
+            "no window title contains {what} (tab names are read only for browsers and Notepad)"
+        )
+    }
+}
+
+/// The note for an `app`/`title` search whose hint matched nothing.
+fn no_match_note(hint: &str, tabs_read: bool, search_tabs: bool, wanted_activate: bool) -> String {
+    let found = no_match(Some(hint), tabs_read, search_tabs);
+    if wanted_activate {
+        format!(
+            "{found}; nothing was activated. The candidates are ranked by recency and window type: activate the right one with window_control, or retry with another hint"
+        )
+    } else {
+        format!("{found}; candidates are ranked by recency and window type")
+    }
+}
+
+/// Waits up to [`TITLE_SETTLE`] for the window title to change from `old`.
+fn settle_title(window: &Window, old: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < TITLE_SETTLE {
+        match window.title() {
+            Ok(t) if t != old => return Ok(()),
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+        super::input::sleep_sliced(Duration::from_millis(50), check)?;
+    }
+    Ok(())
 }
 
 /// The windows that may be meant, in z-order, with what is known about them.
@@ -354,8 +429,8 @@ fn gather(
         {
             continue;
         }
-        let process = desktop::process_info(window.hwnd()).map(|(_, p)| p);
-        rows.push((z, window, name, process));
+        let (pid, process) = desktop::process_info(window.hwnd()).unzip();
+        rows.push((z, window, name, pid, process));
     }
     check()?;
     // An app name matches executables; when none runs, it may be part of
@@ -363,7 +438,7 @@ fn gather(
     if let (Some(wanted), Some(app)) = (wanted.as_ref(), app) {
         let by_process: Vec<bool> = rows
             .iter()
-            .map(|(_, _, _, p)| {
+            .map(|(_, _, _, _, p)| {
                 p.as_deref()
                     .is_some_and(|p| window_pick::process_in(p, wanted))
             })
@@ -373,7 +448,7 @@ fn gather(
             rows.retain(|_| keep.next().unwrap_or(false));
         } else if title_fallback {
             let app = app.to_lowercase();
-            rows.retain(|(_, _, name, _)| name.to_lowercase().contains(&app));
+            rows.retain(|(_, _, name, _, _)| name.to_lowercase().contains(&app));
         } else {
             rows.clear();
         }
@@ -381,7 +456,7 @@ fn gather(
     rows.truncate(MAX_CANDIDATES);
     let mut windows = Vec::new();
     let mut candidates = Vec::new();
-    for (z, window, name, process) in rows {
+    for (z, window, name, pid, process) in rows {
         let (rect, minimized) = match (window.box_rect(), window.is_minimized()) {
             (Ok(r), Ok(m)) => (r, m),
             (Err(Error::WindowNotFound), _) | (_, Err(Error::WindowNotFound)) => continue,
@@ -391,14 +466,11 @@ fn gather(
         candidates.push(Candidate {
             title: name,
             process,
+            pid,
             z,
             foreground: foreground == Some(window.hwnd()),
             minimized,
-            // A minimized window's rect is its icon; use its restored size.
-            area: match (minimized, traits.normal_size) {
-                (true, Some((w, h))) => i64::from(w.max(0)) * i64::from(h.max(0)),
-                _ => i64::from(rect.width) * i64::from(rect.height),
-            },
+            area: size_basis(traits.normal_size, (rect.width, rect.height)),
             owned: traits.owned,
             tool: traits.tool,
             cloaked: traits.cloaked,
@@ -409,20 +481,33 @@ fn gather(
     Ok((windows, candidates))
 }
 
-/// Reads tab names of the most recent browser windows. Failures only add a note.
+/// The area compared for "largest window", on one basis for minimized and
+/// visible windows alike: the restored (`GetWindowPlacement`) size, or the
+/// window rectangle when the placement is unreadable. (A minimized window's
+/// rectangle is only its icon.)
+fn size_basis(normal: Option<(i32, i32)>, rect: (i32, i32)) -> i64 {
+    let (w, h) = normal.unwrap_or(rect);
+    i64::from(w.max(0)) * i64::from(h.max(0))
+}
+
+/// Reads tab names of the most recent browser and Notepad windows into
+/// `candidates` (hover-card suffixes removed) and the names as UI
+/// Automation reported them into `raw`. Returns whether any window's tabs
+/// were read. Failures only add a note.
 fn read_tabs(
     windows: &[Window],
     candidates: &mut [Candidate],
+    raw: &mut [Vec<String>],
     check: &dyn Fn() -> Result<()>,
     notes: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut order: Vec<usize> = (0..candidates.len())
         .filter(|&i| {
-            window_pick::is_browser(candidates[i].process.as_deref()) && !candidates[i].cloaked
+            window_pick::has_tabs(candidates[i].process.as_deref()) && !candidates[i].cloaked
         })
         .collect();
     if order.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     order.sort_by_key(|&i| candidates[i].z);
     order.truncate(MAX_TAB_WINDOWS);
@@ -430,7 +515,7 @@ fn read_tabs(
         Ok(ui) => ui,
         Err(e) => {
             notes.push(format!("tab names unavailable: {e}"));
-            return Ok(());
+            return Ok(false);
         }
     };
     let options = UiSnapshotOptions {
@@ -439,43 +524,66 @@ fn read_tabs(
         max_depth: 25,
         ..UiSnapshotOptions::default()
     };
+    let mut read = false;
     for i in order {
         match ui.snapshot_within(&windows[i], &options, TAB_TIMEOUT, check) {
             Ok(snapshot) => {
-                candidates[i].tabs = snapshot
+                read = true;
+                raw[i] = snapshot
                     .nodes
                     .into_iter()
                     .map(|n| n.name)
                     .filter(|n| !n.trim().is_empty())
                     .collect();
+                candidates[i].tabs = raw[i]
+                    .iter()
+                    .map(|n| window_pick::clean_tab_name(n).to_owned())
+                    .collect();
             }
-            Err(e @ Error::Stopped) => return Err(e),
-            Err(e) if super::errors::report(&e).code == autogui_protocol::ErrorCode::Cancelled => {
-                return Err(e);
-            }
+            Err(e) if is_fatal(&e) => return Err(e),
             Err(e) => notes.push(format!("tabs of '{}' unreadable: {e}", candidates[i].title)),
         }
     }
-    Ok(())
+    Ok(read)
 }
 
-/// Selects the tab named `name` (exact) with SelectionItemPattern, falling
-/// back to InvokePattern; neither moves the mouse.
-fn select_tab(window: &Window, name: &str, check: &dyn Fn() -> Result<()>) -> Result<()> {
+/// Selects the tab with the first of `names` that exists (exact name), with
+/// SelectionItemPattern, falling back to InvokePattern; neither moves the
+/// mouse.
+fn select_tab(window: &Window, names: &[&str], check: &dyn Fn() -> Result<()>) -> Result<()> {
     let mut ui = UiAutomation::new()?;
-    let selector = UiSelector {
-        name: Some(name.to_owned()),
-        name_match: NameMatch::Exact,
-        role: Some("TabItem".into()),
-        ..UiSelector::default()
-    };
-    match ui.act_within(window, &selector, UiAction::Select, TAB_TIMEOUT, check) {
-        Ok(_) => Ok(()),
-        Err(e @ Error::Stopped) => Err(e),
-        Err(_) => ui
-            .act_within(window, &selector, UiAction::Invoke, TAB_TIMEOUT, check)
-            .map(|_| ()),
+    try_select(names, &mut |name, action| {
+        let selector = UiSelector {
+            name: Some(name.to_owned()),
+            name_match: NameMatch::Exact,
+            role: Some("TabItem".into()),
+            ..UiSelector::default()
+        };
+        ui.act_within(window, &selector, action, TAB_TIMEOUT, check)
+            .map(|_| ())
+    })
+}
+
+/// Tries Select then Invoke for each distinct name until one succeeds. A
+/// stop or a cancellation ends the attempt at once and is returned as is;
+/// otherwise the last failure is returned.
+fn try_select(names: &[&str], act: &mut dyn FnMut(&str, UiAction) -> Result<()>) -> Result<()> {
+    let mut last = Error::ElementNotFound;
+    let mut tried: Vec<&str> = Vec::new();
+    for &name in names {
+        if tried.contains(&name) {
+            continue;
+        }
+        tried.push(name);
+        for action in [UiAction::Select, UiAction::Invoke] {
+            match act(name, action) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_fatal(&e) => return Err(e),
+                Err(e) => last = e,
+            }
+        }
     }
+    Err(last)
 }
 
 /// Asks the vision delegate to choose among the close candidates.
@@ -524,4 +632,188 @@ fn ask_choice(
         .and_then(|c| usize::try_from(c).ok())
         .filter(|&c| c < shown.len());
     Ok((choice, json.get("reason").cloned().unwrap_or(Value::Null)))
+}
+
+/// The process chain running this server (agent CLI, shell, terminal):
+/// their windows rank last (`window_pick::rank`). Read on every call, as the
+/// chain may change while the server runs.
+#[cfg(windows)]
+mod host {
+    use crate::window_pick;
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// pid -> (parent pid, executable name) for every running process.
+    fn processes() -> HashMap<u32, (u32, String)> {
+        let mut table = HashMap::new();
+        // SAFETY: plain snapshot request; the handle is checked and closed below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return table;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..PROCESSENTRY32W::default()
+        };
+        // SAFETY: snapshot is a valid process snapshot and entry is a
+        // writable PROCESSENTRY32W whose dwSize is set.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, exe));
+            // SAFETY: as for Process32FirstW above.
+            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: snapshot was returned by CreateToolhelp32Snapshot and is
+        // closed once.
+        unsafe { CloseHandle(snapshot) };
+        table
+    }
+
+    /// Creation time of `pid` (100 ns units), when the process can be opened.
+    fn created(pid: u32) -> Option<u64> {
+        // SAFETY: plain handle query; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut times = [FILETIME::default(); 4];
+        let [creation, exit, kernel, user] = &mut times;
+        // SAFETY: handle is an open process handle with query rights and
+        // the four FILETIME out pointers are valid and distinct.
+        let ok = unsafe { GetProcessTimes(handle, creation, exit, kernel, user) } != 0;
+        // SAFETY: handle was returned by OpenProcess and is closed once.
+        unsafe { CloseHandle(handle) };
+        ok.then(|| u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime))
+    }
+
+    pub(super) fn pids() -> Vec<u32> {
+        let table = processes();
+        window_pick::host_chain(
+            std::process::id(),
+            &|pid| table.get(&pid).cloned(),
+            &created,
+        )
+    }
+}
+
+#[cfg(not(windows))]
+mod host {
+    pub(super) fn pids() -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn not_found_text_has_no_launch_hint_unless_allowed() {
+        let denied = not_open(Some("blender"), None, false);
+        assert_eq!(
+            denied,
+            "no open window of 'blender'; ask the user to open it, or check windows_list"
+        );
+        assert!(!denied.contains("app_launch"));
+        let allowed = not_open(None, Some("x"), true);
+        assert!(allowed.contains("app_launch"), "{allowed}");
+        let error = not_found(denied.clone());
+        let report = super::super::errors::report(&error);
+        assert_eq!(report.code, autogui_protocol::ErrorCode::NotFound);
+    }
+
+    /// live B7: the note must not claim that tabs were searched when they
+    /// were not.
+    #[test]
+    fn no_match_note_says_what_was_searched() {
+        assert_eq!(
+            no_match(Some("alpha"), true, true),
+            "no window title or tab name contains 'alpha'"
+        );
+        assert!(no_match(Some("alpha"), false, false).contains("search_tabs is false"));
+        let unread = no_match(None, false, true);
+        assert!(unread.starts_with("no window title contains the hint"));
+        assert!(!unread.contains("title or tab"));
+        let note = no_match_note("alpha", false, true, true);
+        assert!(note.contains("nothing was activated"), "{note}");
+        assert!(!no_match_note("alpha", true, true, false).contains("activated"));
+    }
+
+    /// live B11: minimized and visible windows compare restored sizes.
+    #[test]
+    fn size_basis_is_the_restored_size_for_every_window() {
+        // Visible, maximized: the restored size, not the maximized rect.
+        assert_eq!(size_basis(Some((1728, 893)), (2560, 1400)), 1728 * 893);
+        // Minimized: the icon rect is ignored.
+        assert_eq!(size_basis(Some((1728, 893)), (237, 39)), 1728 * 893);
+        assert_eq!(size_basis(None, (800, 600)), 800 * 600);
+        assert_eq!(size_basis(Some((-5, 10)), (1, 1)), 0);
+    }
+
+    /// review-a L7: a cancelled or stopped tab selection ends the call
+    /// instead of becoming a note, and no further pattern is tried.
+    #[test]
+    fn tab_selection_propagates_stop_and_cancellation() {
+        for fatal in [Error::Stopped, super::super::errors::cancelled()] {
+            let calls = RefCell::new(Vec::new());
+            let code = super::super::errors::report(&fatal).code;
+            let mut first = Some(fatal);
+            let out = try_select(&["Docs", "Docs - raw"], &mut |name, action| {
+                calls.borrow_mut().push((name.to_owned(), action));
+                Err(first.take().unwrap_or(Error::ElementNotFound))
+            });
+            let error = out.expect_err("must fail");
+            assert!(is_fatal(&error), "{error}");
+            assert_eq!(super::super::errors::report(&error).code, code);
+            assert_eq!(calls.borrow().len(), 1, "no Invoke after a stop");
+        }
+    }
+
+    #[test]
+    fn tab_selection_falls_back_to_invoke_then_the_raw_name() {
+        let calls = RefCell::new(Vec::new());
+        let out = try_select(
+            &["Docs", "Docs", "Docs - Memory usage - 5 MB"],
+            &mut |name, action| {
+                calls.borrow_mut().push((name.to_owned(), action));
+                if name == "Docs - Memory usage - 5 MB" && action == UiAction::Invoke {
+                    Ok(())
+                } else {
+                    Err(Error::ElementNotFound)
+                }
+            },
+        );
+        assert!(out.is_ok());
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 4, "duplicate names are tried once: {calls:?}");
+        assert_eq!(calls[1], ("Docs".to_owned(), UiAction::Invoke));
+        let fail = try_select(&["x"], &mut |_, _| Err(Error::Uia("busy".into())));
+        assert!(matches!(fail, Err(Error::Uia(_))));
+    }
+
+    /// The host chain read from the live process table starts at this
+    /// process (read-only; no window is touched).
+    #[test]
+    fn host_pids_start_with_this_process() {
+        let pids = host::pids();
+        if cfg!(windows) {
+            assert_eq!(pids.first(), Some(&std::process::id()));
+        } else {
+            assert!(pids.is_empty());
+        }
+    }
 }
