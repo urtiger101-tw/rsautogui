@@ -46,6 +46,8 @@ pub struct Session {
     stop: StopLatch,
     /// UI Automation client and element refs (`mcp/ui.rs`).
     pub(super) ui: super::ui::UiState,
+    /// Processes whose startup screen `window_find` already closed.
+    pub(super) startup_dismissed: std::collections::HashSet<u32>,
     /// Nesting depth of `call`; above zero while `run` executes its steps.
     /// Only [`DepthGuard`] changes it.
     depth: u32,

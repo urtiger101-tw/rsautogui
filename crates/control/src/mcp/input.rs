@@ -428,14 +428,16 @@ mod tests {
 
         let mut polls = 0;
         let start = Instant::now();
-        sleep_sliced(Duration::from_millis(100), || {
+        sleep_sliced(Duration::from_millis(200), || {
             polls += 1;
             Ok(())
         })
         .unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(100));
-        // At most 16 ms between polls: at least 100/16 slices plus the last poll.
-        assert!(polls >= 8, "{polls} polls");
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        // Slices are 16 ms, but a Windows sleep rounds up to the ~15.6 ms
+        // timer tick and a busy CI runner adds more, so the poll count varies.
+        // Four or more polls in 200 ms still rule out one long sleep.
+        assert!(polls >= 4, "{polls} polls");
 
         let mut polls = 0;
         let start = Instant::now();

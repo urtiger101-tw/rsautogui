@@ -40,6 +40,19 @@ const ALIASES: &[(&[&str], &[&str])] = &[
     (&["telegram"], &["telegram"]),
 ];
 
+/// Apps that open with a startup screen blocking their main window, and the
+/// keys that close it (Blender's splash closes on Escape).
+const STARTUP_SCREENS: &[(&str, &[&str])] = &[("blender", &["escape"])];
+
+/// The keys that close `process`'s startup screen, if it has one.
+pub(crate) fn startup_keys(process: Option<&str>) -> Option<&'static [&'static str]> {
+    let base = exe_base(process?);
+    STARTUP_SCREENS
+        .iter()
+        .find(|(name, _)| *name == base)
+        .map(|(_, keys)| *keys)
+}
+
 /// Executables whose windows hold tabs worth searching through UI Automation.
 const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"];
 
@@ -64,6 +77,13 @@ pub(crate) fn app_processes(app: &str) -> Vec<String> {
         }
     }
     vec![exe_base(key)]
+}
+
+/// Whether `app` is one of the friendly names in [`ALIASES`].
+pub(crate) fn is_known_app(app: &str) -> bool {
+    let key = app.trim().to_lowercase();
+    let key = key.strip_suffix(".exe").unwrap_or(&key);
+    ALIASES.iter().any(|(names, _)| names.contains(&key))
 }
 
 /// Whether `process` (an executable path or name) is one of `wanted`.
@@ -278,6 +298,25 @@ mod tests {
         assert!(!process_in("x.exe", &["*".to_owned()]), "empty prefix");
         assert!(is_browser(Some("C:\\x\\msedge.exe")));
         assert!(!is_browser(Some("blender.exe")) && !is_browser(None));
+    }
+
+    #[test]
+    fn known_apps_are_the_aliases() {
+        assert!(is_known_app("Blender") && is_known_app("chrome.exe") && is_known_app("VS Code"));
+        assert!(!is_known_app("Antigravity") && !is_known_app("notepad++"));
+    }
+
+    #[test]
+    fn startup_screens_are_known_per_executable() {
+        assert_eq!(
+            startup_keys(Some(
+                "C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe"
+            )),
+            Some(&["escape"][..])
+        );
+        assert_eq!(startup_keys(Some("BLENDER.EXE")), Some(&["escape"][..]));
+        assert_eq!(startup_keys(Some("chrome.exe")), None);
+        assert_eq!(startup_keys(None), None);
     }
 
     #[test]

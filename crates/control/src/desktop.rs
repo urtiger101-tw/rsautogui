@@ -107,6 +107,11 @@ pub(crate) struct Traits {
     pub normal_size: Option<(i32, i32)>,
 }
 
+/// How long ago process `pid` started; `None` when Windows denies the query.
+pub(crate) fn process_age(pid: u32) -> Option<Duration> {
+    imp::process_age(pid)
+}
+
 /// Reads [`Traits`]; unreadable values are `false`.
 pub(crate) fn traits(hwnd: isize) -> Traits {
     imp::traits(hwnd)
@@ -277,10 +282,12 @@ pub(crate) fn launch_with(l: &Launch, allowed: bool) -> Result<u32> {
 
 #[cfg(windows)]
 mod imp {
+    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowPlacement,
@@ -322,6 +329,37 @@ mod imp {
         }
         let buf: &[u16] = if too_small { &heap } else { &stack };
         Some((pid, String::from_utf16_lossy(&buf[..len as usize])))
+    }
+
+    fn ticks(t: FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+
+    pub(super) fn process_age(pid: u32) -> Option<std::time::Duration> {
+        // SAFETY: plain handle query; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: four valid FILETIME out pointers and a live process handle.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+        // SAFETY: handle came from OpenProcess and is closed exactly once.
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            return None;
+        }
+        let mut now = zero;
+        // SAFETY: `now` is a valid FILETIME out pointer.
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        // FILETIME counts 100 ns intervals.
+        let age = ticks(now).checked_sub(ticks(created))?;
+        Some(std::time::Duration::from_nanos(age.saturating_mul(100)))
     }
 
     pub(super) fn class_name(hwnd: isize) -> Option<String> {
@@ -370,6 +408,9 @@ mod imp {
         None
     }
     pub(super) fn class_name(_: isize) -> Option<String> {
+        None
+    }
+    pub(super) fn process_age(_: u32) -> Option<std::time::Duration> {
         None
     }
     pub(super) fn traits(_: isize) -> super::Traits {
