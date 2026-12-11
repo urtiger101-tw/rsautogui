@@ -2825,7 +2825,7 @@
   {
     "name": "window_find",
     "title": "Find and Switch Window",
-    "description": "Find the right window of an app and switch to it, choosing automatically when several windows match (two Chrome windows, Blender's main window and its Preferences, ...). app is a friendly name or executable (chrome, edge, firefox, browser, blender, vscode, notepad, explorer, terminal, word, excel, unity, godot, ... or any exe base name; when no process matches it is tried as a title substring). hint describes the wanted window (page title, file name, document); it is matched against titles and, for browsers whose titles miss it, against tab names read through UI Automation, and a matching background tab is selected. Candidates are scored (hint, foreground, most recently used, main window over popups/tool/cloaked/tiny windows); reasons and the runner-up list are returned. When the best two scores are close, ambiguous is true and the most recently used one wins, unless ask_model:true lets the user's configured vision delegate pick from the text list (no screenshot is sent). Activates the choice by default. Refreshes targets in ranking order (target = the choice); previous targets are invalid.",
+    "description": "Find the right window of an app and switch to it, choosing automatically when several windows match (two Chrome windows, Blender's main window and its Preferences, ...). app is a friendly name or executable (chrome, edge, firefox, browser, blender, vscode, notepad, explorer, terminal, word, excel, unity, godot, ... or any exe base name; when no process matches it is tried as a title substring). hint describes the wanted window (page title, file name, document); it is matched against titles and, for browsers whose titles miss it, against tab names read through UI Automation, and a matching background tab is selected. Candidates are scored (hint, foreground, most recently used, main window over popups/tool/cloaked/tiny windows); reasons and the runner-up list are returned. When the best two scores are close, ambiguous is true and the most recently used one wins, unless ask_model:true lets the user's configured vision delegate pick from the text list (no screenshot is sent). Activates the choice by default, retrying for up to 3 s while a just-started app refuses the foreground; wait polls for a window that is not open yet; for apps with a known startup screen (Blender's splash) that started under 2 minutes ago, it sends the closing key (Escape) once per process unless dismiss_startup is false. Refreshes targets in ranking order (target = the choice); previous targets are invalid.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2880,6 +2880,18 @@
             "max"
           ],
           "description": "Reasoning effort for the delegate (with ask_model)"
+        },
+        "wait": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30,
+          "default": 0,
+          "description": "Seconds to wait for a matching window to appear (use right after launching the app)"
+        },
+        "dismiss_startup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Close a known startup screen (Blender's splash: Escape) once, when the app started under 2 minutes ago"
         }
       },
       "required": [],
@@ -3004,6 +3016,9 @@
           "items": {
             "type": "string"
           }
+        },
+        "startup_dismissed": {
+          "description": "{keys, process_age_ms} when a startup screen was closed; null otherwise."
         }
       },
       "additionalProperties": true

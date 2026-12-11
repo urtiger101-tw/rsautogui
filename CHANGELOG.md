@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- `window_find` takes `wait` (0–30 s, default 0) to poll for the window of an app that is still starting. Call `window_find {app:"blender", wait:30}` right after launching Blender.
+- `window_find` closes a known startup screen (`dismiss_startup`, default on). Blender's splash used to block the main window until someone pressed Escape or clicked elsewhere. When the chosen window belongs to an app with a known startup screen (currently only Blender) whose process started under 2 minutes ago, `window_find` waits until the process is 4 s old, so the splash has been drawn. It then sends the closing key once per process and connection and reports `startup_dismissed {keys, process_age_ms}`.
+
+### Fixed
+
+- **`window_find` picked the wrong window right after Blender started.** `blender.exe` is a console program: Windows opens a terminal titled `...\blender.exe` before Blender's own window exists. The title fallback matched that terminal, and `window_find` switched to it.
+  - Known apps (chrome, blender, vscode, … the friendly names) now match by executable only.
+  - Other names fall back to a title substring only after `wait` has passed.
+- `window_find` retries activation for up to 3 s while Windows refuses the foreground. A just-started app often does this, which made the first call fail with `permission denied: SetForegroundWindow`.
+
 ### Changed
 
 - Internal: `action_log.rs` is split into `redact` and `clock` submodules, and the `mcp/session.rs` tests move to `mcp/session/tests.rs` (the error-mapping tests to `mcp/errors.rs`). This completes the split shipped in 0.6.0, which divided `uia`, `uia_win`, the `locate` tests, `commands/ui`, `mcp/ui`, `overlay`, `commands/session` and the protocol `server` into submodules. No behaviour change.

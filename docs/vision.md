@@ -21,6 +21,8 @@ AutoGui 新增兩個 MCP 工具：
 | `activate` | 預設 `true`：切到前景（最小化時先還原） |
 | `search_tabs` / `select_tab` | 預設 `true`：標題都沒有 hint 時，用 UI Automation 讀瀏覽器分頁名稱，找到就選取該分頁（不移動滑鼠） |
 | `ask_model` | 分數接近時，交給視覺委派模型依標題與分頁清單決定（不傳截圖） |
+| `wait` | 0–30 秒：剛啟動 App 時等待它自己的視窗出現（例如 `{app:"blender", wait:30}`） |
+| `dismiss_startup` | 預設 `true`：剛啟動（2 分鐘內）的 Blender 會自動按 Esc 關閉啟動畫面一次 |
 
 評分依據：hint 出現在標題或分頁、前景視窗、最近使用（z-order）、主視窗優先於對話框／工具視窗／其他虛擬桌面的視窗／極小視窗。回傳 `reasons`、`ambiguous`、`decided_by` 與最多 10 個 `candidates`（各有 target）。選錯時，用其他候選的 target 呼叫 `window_control activate`。
 

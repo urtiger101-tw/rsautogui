@@ -804,7 +804,9 @@ MCP：`ui_snapshot`（唯讀）、`ui_click`、`ui_set_value`、`ui_wait`（唯�
 - `app`：友善名稱對應執行檔（`crates/control/src/window_pick.rs` 的 `ALIASES`，如 chrome→`chrome`、edge→`msedge`、browser→所有瀏覽器、blender→`blender`、vscode→`code`、godot→`godot*` 前綴），其餘視為執行檔基本名稱；沒有任何視窗的 process 符合時改當標題子字串。`title` 為必要的標題子字串（不分大小寫）。只考慮有標題、非操作提示視窗，依 z-order 最多 64 個。
 - 評分（純函式 `window_pick::rank`，單元測試涵蓋）：hint 完整出現在標題 +100、部分字詞最多 +60；瀏覽器分頁名稱符合時 ×0.8 計分並記錄分頁；前景 +15；z-order 排名 +10/+8/+6…；最大（最小化時用 `GetWindowPlacement` 還原尺寸）+5；最小化 −5；有 owner −10；`WS_EX_TOOLWINDOW` −40；DWM cloaked −30；未最小化且面積 < 200×120 −40。前兩名差距 ≤ 5 → `ambiguous:true`，仍選 z-order 較前者，除非 `ask_model` 由視覺委派模型依文字清單（標題、process、分頁名稱；不傳截圖）選擇。只有 hint 時，結果必須符合 hint。
 - 只有在沒有任何標題完整含 hint 時，才以 UI Automation（role `TabItem`，每視窗 3 秒、最多 6 個瀏覽器視窗）讀分頁名稱；讀取失敗只加 `notes`。
-- `activate` 時呼叫 `Window::activate` 並確認前景；符合的背景分頁以 SelectionItemPattern（失敗改 InvokePattern）選取，不移動滑鼠。
+- `wait`（0–30 秒，預設 0）：每 150 ms 重新列舉，直到有符合的視窗。`app` 為 `ALIASES` 內的已知名稱時只依執行檔比對；未知名稱在 `wait` 用完後才退回標題子字串（`blender.exe` 是主控台程式，啟動時會先出現標題為其路徑的終端機視窗）。
+- `activate` 時呼叫 `Window::activate` 並確認前景，`PermissionDenied`（SetForegroundWindow／失去前景）時每 150 ms 重試，最多 3 秒；符合的背景分頁以 SelectionItemPattern（失敗改 InvokePattern）選取，不移動滑鼠。
+- `dismiss_startup`（預設 true）：選中視窗的執行檔在 `window_pick::STARTUP_SCREENS`（目前 blender→Escape）、process 啟動未滿 120 秒、且此連線尚未對該 pid 處理過時，等到 process 滿 4 秒（啟動畫面已繪製），確認前景後送出關閉按鍵一次，輸出 `startup_dismissed {keys, process_age_ms}`；否則為 null。
 - 依排名重新註冊 target（最多 10 個；`target` 為選擇結果，舊 target 失效）。輸出 `target, window, score, reasons, ambiguous, decided_by, model, tab, activated, candidates[], notes[]`。沒有符合 → `not_found`。
 
 ### 23.2 視覺委派（`vision_ask`、`autogui-control vision`）
