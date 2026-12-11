@@ -8,7 +8,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -108,21 +108,26 @@ pub(crate) fn get_text() -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-pub(crate) fn set_text(text: &str) -> Result<()> {
-    let units = encode_utf16_nul(text);
-    let bytes = units.len() * std::mem::size_of::<u16>();
-    let _guard = ClipboardGuard::open()?;
-    // SAFETY: the clipboard is open on this thread.
-    if unsafe { EmptyClipboard() } == 0 {
-        return Err(step_error("EmptyClipboard"));
-    }
+/// Registered formats that keep a write out of Windows clipboard history,
+/// cloud clipboard sync and clipboard monitors, with the DWORD stored for
+/// each (the first accepts any data). Text pasted by automation may be a
+/// secret, so it must not outlive the paste.
+pub(crate) const PRIVATE_FORMATS: [(&str, u32); 3] = [
+    ("ExcludeClipboardContentFromMonitorProcessing", 0),
+    ("CanIncludeInClipboardHistory", 0),
+    ("CanUploadToCloudClipboard", 0),
+];
+
+/// Copies `data` into a new movable global block and hands it to the open
+/// clipboard as `format`. The caller must hold the clipboard open.
+fn put(format: u32, data: &[u8], step: &str) -> Result<()> {
     // SAFETY: allocates a movable global block; freed below on failure.
-    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+    let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len()) };
     if handle.is_null() {
         return Err(step_error("GlobalAlloc"));
     }
-    // SAFETY: handle is a fresh block of `bytes` bytes.
-    let dest = unsafe { GlobalLock(handle) } as *mut u16;
+    // SAFETY: handle is a fresh block of `data.len()` bytes.
+    let dest = unsafe { GlobalLock(handle) }.cast::<u8>();
     if dest.is_null() {
         // SAFETY: the block was allocated above and has not been shared.
         unsafe {
@@ -130,15 +135,17 @@ pub(crate) fn set_text(text: &str) -> Result<()> {
         }
         return Err(step_error("GlobalLock"));
     }
-    // SAFETY: dest has room for `units.len()` u16 slots in the locked block.
+    // SAFETY: dest has room for `data.len()` bytes in the locked block, and
+    // the source is a separate Rust slice, so the ranges do not overlap.
     unsafe {
-        ptr::copy_nonoverlapping(units.as_ptr(), dest, units.len());
+        ptr::copy_nonoverlapping(data.as_ptr(), dest, data.len());
         GlobalUnlock(handle);
     }
-    // SAFETY: on success the system owns the block; on failure it is still ours.
-    let stored = unsafe { SetClipboardData(CF_UNICODETEXT, handle) };
+    // SAFETY: the clipboard is open on this thread (caller contract); on
+    // success the system owns the block, on failure it is still ours.
+    let stored = unsafe { SetClipboardData(format, handle) };
     if stored.is_null() {
-        let error = step_error("SetClipboardData");
+        let error = step_error(step);
         // SAFETY: the clipboard refused the block, so this code still owns it.
         unsafe {
             GlobalFree(handle);
@@ -146,4 +153,68 @@ pub(crate) fn set_text(text: &str) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Replaces the clipboard with `text`, marked so that Windows keeps it out
+/// of clipboard history and cloud clipboard (SPEC §20). Fails closed: if a
+/// marker cannot be set, the text is not placed either.
+pub(crate) fn set_text(text: &str) -> Result<()> {
+    let units = encode_utf16_nul(text);
+    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_ne_bytes()).collect();
+    let _guard = ClipboardGuard::open()?;
+    // SAFETY: the clipboard is open on this thread.
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(step_error("EmptyClipboard"));
+    }
+    for (name, value) in PRIVATE_FORMATS {
+        let wide = encode_utf16_nul(name);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+        let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        if format == 0 {
+            return Err(step_error("RegisterClipboardFormatW"));
+        }
+        put(format, &value.to_ne_bytes(), "SetClipboardData")?;
+    }
+    put(CF_UNICODETEXT, &bytes, "SetClipboardData")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_formats_keep_text_out_of_history_and_cloud() {
+        let names: Vec<&str> = PRIVATE_FORMATS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard"
+            ]
+        );
+        // Both opt-outs are documented as a DWORD 0.
+        assert!(PRIVATE_FORMATS[1..].iter().all(|(_, v)| *v == 0));
+    }
+
+    /// Writes the real clipboard (replacing the user's clipboard text).
+    #[test]
+    #[ignore = "writes the real clipboard; set AUTOGUI_LIVE=1"]
+    fn live_set_text_adds_the_private_formats() {
+        if std::env::var("AUTOGUI_LIVE").as_deref() != Ok("1") {
+            return;
+        }
+        set_text("autogui private clipboard test").unwrap();
+        let _guard = ClipboardGuard::open().unwrap();
+        for (name, _) in PRIVATE_FORMATS {
+            let wide = encode_utf16_nul(name);
+            // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+            let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+            assert_ne!(format, 0, "{name}");
+            // SAFETY: the clipboard is open on this thread.
+            assert_ne!(unsafe { IsClipboardFormatAvailable(format) }, 0, "{name}");
+        }
+        // SAFETY: the clipboard is open on this thread.
+        assert_ne!(unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }, 0);
+    }
 }

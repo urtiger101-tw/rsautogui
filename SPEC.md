@@ -780,6 +780,7 @@ MCP：`ui_snapshot`（唯讀）、`ui_click`、`ui_set_value`、`ui_wait`（唯�
 - `src/clipboard.rs` / `src/clipboard_win.rs`：`pub fn get_text() -> Result<Option<String>>`、`pub fn set_text(text: &str) -> Result<()>`。
 - `AutoGui::paste(&mut self, text: &str, restore: bool) -> Result<bool>`：設定文字、送 Ctrl+V、等待 150 ms 後還原；回傳是否已還原。
 - 只還原文字；原剪貼簿非文字時不還原，結果會說明。送 Ctrl+V 前重新確認前景視窗。
+- Windows 寫入時同時放入註冊格式 `ExcludeClipboardContentFromMonitorProcessing`（任意資料）、`CanIncludeInClipboardHistory`（DWORD 0）、`CanUploadToCloudClipboard`（DWORD 0），讓文字不進剪貼簿歷程記錄與雲端剪貼簿（還原的舊文字亦同）；任一格式設定失敗則整個寫入失敗。
 - MCP：`paste_text`；CLI：`paste <title> <text>`。
 
 ## 21. Agent 工具：等待與批次
