@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1 — 2026-12-12
+
+### Fixed
+
+- If Codex MCP registration changes, creates or removes `config.toml` and then fails, Setup and the ZIP installer now roll back the change with the rest of the installation. If the CLI leaves the file unchanged, the installer warns and continues with the other hosts.
+- Packaging checks the launcher and runtime versions against the workspace before producing a ZIP or Setup. Use `-TargetDir` to select a custom Cargo output directory. Packages include the MIT license and only the intended Skill files.
+
+### Documentation and verification
+
+- Updated the Traditional Chinese instructions for download verification, upgrades, MCP connection checks, covered windows and screenshot coordinates.
+- Windows CI now packages the build and tests isolated installation profiles. Repository checks also cover documentation links, live-test isolation and the Skill tool list.
+
 ## 0.7.0 — 2026-12-11
 
 This release closes a privacy gap found in live testing: a full-screen Remote Desktop window covered the target, and `vision_ask` sent that window's pixels to the model. Several tools now refuse in situations they used to allow; see **Changed**.
