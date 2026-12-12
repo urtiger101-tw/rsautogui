@@ -10,12 +10,18 @@ The `autogui` library is independently implemented in Rust and modeled on PyAuto
 
 ### 1. 安裝
 
-需要 Windows 10 1703 以上（x64）。執行 `AutoGui-0.7.0-setup.exe`（每位使用者安裝，不需系統管理員權限、不修改 PATH），或解壓縮發行包後執行 `install.cmd`。預設安裝位置是 `%LOCALAPPDATA%\Programs\AutoGui`。
+在 Windows 10 1703 以上（x64）開啟 [GitHub Releases](https://github.com/urtiger101-tw/rsautogui/releases/latest)，下載安裝程式或 ZIP，以及同一版的 `SHA256SUMS.txt`。[核對 SHA-256](docs/agent-installation.md#核對下載檔) 後，選一種方式安裝。
+
+- **安裝程式**　執行 `AutoGui-0.7.1-setup.exe`，勾選要使用的 Skill 和 MCP。升級前先關閉正在使用 AutoGui 的 Agent。
+- **ZIP**　解壓縮整包後執行 `install.cmd`。升級前先用舊版 `uninstall.ps1` 解除安裝，保留自己的設定備份。
+
+預設安裝到 `%LOCALAPPDATA%\Programs\AutoGui`，不需管理員權限，也不會修改 PATH。安裝後重新啟動所選 Agent，並在 PowerShell 檢查版本與環境。
 
 ```powershell
 $exe = "$env:LOCALAPPDATA\Programs\AutoGui\autogui-control.exe"
-& $exe doctor     # 唯讀健康檢查
-& $exe help       # 命令說明；加 --lang zh 顯示繁體中文
+& $exe --version
+& $exe --lang zh doctor
+& $exe --lang zh help
 ```
 
 從原始碼建置：`cargo build --release --workspace --locked`。`autogui-control.exe` 與 `autogui_runtime.dll` 必須放在同一個資料夾。下文的 `autogui-control` 指這個 EXE；未加入 PATH 時請用完整路徑。
@@ -25,6 +31,8 @@ $exe = "$env:LOCALAPPDATA\Programs\AutoGui\autogui-control.exe"
 `autogui-control doctor` 只讀取狀態，不送出任何滑鼠或鍵盤輸入。它檢查 Runtime DLL 與 ABI、EXE 與 DLL 版本、工作階段是否就緒、Claude Code／Claude Desktop／Codex／OpenCode／AGY 的 MCP 註冊、Skill 的 `runtime.json`，並實際與 MCP 進行一次握手。有失敗項時結束碼為 `5`；`doctor --json` 供腳本使用。之後任何操作失敗，都先執行 `doctor`。
 
 ### 3. 連接你的 Agent
+
+若已勾選 MCP，請在 Agent 裡要求「只呼叫 AutoGui 的 `session_status`，回報桌面是否就緒」。收到工具回應後再進行操作。`doctor` 的握手只檢查本機伺服器，即使結束碼為 0，也要留意所選 Agent 的註冊警告。
 
 安裝程式可直接替所選 Agent 寫入 Skill 與 MCP 設定（見 [安裝、DLL 與 MCP 指南](docs/agent-installation.md)）。若要手動設定，用 `mcp config` 產生片段，其中 `<exe>` 是 `autogui-control.exe` 的完整路徑：
 
@@ -98,7 +106,7 @@ CLI 的結束碼可用於腳本判斷，失敗時 stderr 會說明原因（搭�
 
 ## Windows Agent 套件：按需載入 DLL、MCP、Skills
 
-完整功能保留在 `autogui_runtime.dll`，搭配小型 `autogui-control.exe`。Help、MCP 初始化及工具列舉不載入 DLL；第一次執行控制工具時才載入。原本所有 `image` 預設格式仍保留。Release 同時使用大小最佳化、Thin LTO 與符號移除，辨識核心及 FFT 維持效能最佳化，並保留 unwind 清理。
+完整功能保留在 `autogui_runtime.dll`，搭配小型 `autogui-control.exe`。Help、MCP 初始化及工具列舉不載入 DLL，第一次執行控制工具時才載入。圖片檔支援 PNG、JPEG、BMP，也能讀取二進位 PPM P6。Release 同時使用大小最佳化、Thin LTO 與符號移除，辨識核心及 FFT 維持效能最佳化，並保留 unwind 清理。
 
 發行包解壓縮後執行 `install.cmd`，或執行 `AutoGui-<版本>-setup.exe`（Inno Setup 每位使用者安裝程式，見下節），可分別選擇安裝 **Skill**（Codex、Claude Code、OpenCode、AGY）與 **MCP**（再加上 Claude Desktop），也能只安裝程式或自訂 Skill 目錄。安裝器備份既有設定；解除安裝保護後續修改。不要將 EXE 與 DLL 分開移動。
 
@@ -108,8 +116,7 @@ cd rsautogui
 cargo build --release --workspace --all-features --locked
 .\target\release\autogui-control.exe --help
 .\target\release\autogui-control.exe mcp
-.\scripts\package.ps1 -SkipBuild
-.\scripts\package.ps1 -SkipBuild -Installer
+.\scripts\package.ps1 -SkipBuild -Installer  # 需要 Inno Setup，僅打包 ZIP 時移除 -Installer
 ```
 
 ### Inno Setup 安裝程式
@@ -135,7 +142,7 @@ cargo build --release --workspace --all-features --locked
 | `image_not_found` | 逾時前找不到範本 | 是 |
 | `not_found` | 檔案或其他指定資源不存在 | 否 |
 | `fail_safe` | 游標位於主螢幕角落，已中止輸入 | 是（移開游標後） |
-| `permission_denied` | Windows 拒絕（焦點鎖定、完整性層級、政策） | 否 |
+| `permission_denied` | 目標被遮擋、焦點鎖定、完整性層級或政策限制 | 否 |
 | `timeout` | 等待未在時限內達到狀態 | 是 |
 | `cancelled` | 用戶端取消或中斷連線；未再送出輸入 | 是 |
 | `unsupported` | 此平台或建置不支援 | 否 |
@@ -149,9 +156,11 @@ cargo build --release --workspace --all-features --locked
 
 個別回應的 `retryable` 以實際欄位為準。`hint` 會給出下一步，例如「重新執行 `windows_list`」。
 
+如果 `capture`、視窗模式的 `vision_ask` 或指標操作提示目標被遮擋，請把目標切到前景、移開遮擋的視窗，再重新擷取。只有確定要讀取整個顯示器時才用 `display_capture`，畫面可能包含其他應用程式的內容。
+
 此外，伺服器提供 `logging` 能力與 `logging/setLevel`；螢幕保護程式的暫停租約會以 `notifications/message` 通知。`resources/list`、`resources/templates/list` 與 `prompts/list` 回傳空清單。
 
-**重要**：`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll` 使用最近一次 `capture` 或 `display_capture` 的 `capture_id`（60 秒內有效、單次使用）與截圖內座標。`capture` 與 `display_capture` 支援選填 `max_width`（256–16384）等比例縮小回傳 PNG 以降低 token 與延遲，結果會附帶 `image` 與 `scale`；兩者另支援 `format:"jpeg"` 與 `quality`（1–100，預設 75）以縮小影像，`capture` 另支援 `marks:true`（Set-of-Mark：在回傳影像畫編號方框，並回傳各編號對應的元素 ref、角色、名稱與可直接給 `click_at` 的座標；會使先前的元素 ref 失效，伺服器不呼叫任何模型）；座標仍以回傳 PNG 像素為準，由伺服器自動映射回桌面座標，32×32 像素驗證仍比對原始解析度畫面。任何嘗試都會消耗憑證；輸入後應重新擷取，確認實際結果。輸入送出不代表任務完成。
+**重要**：`click_at`、`pointer_move`、`drag`、`drag_path`、`scroll` 使用最近一次 `capture` 或 `display_capture` 的 `capture_id`（60 秒內有效、單次使用）與截圖內座標。`capture` 與 `display_capture` 支援選填 `max_width`（256–16384）等比例縮小回傳影像以降低 token 與延遲，結果會附帶 `image` 與 `scale`；兩者另支援 `format:"jpeg"` 與 `quality`（1–100，預設 75）以縮小影像，`capture` 另支援 `marks:true`（Set-of-Mark：在回傳影像畫編號方框，並回傳各編號對應的元素 ref、角色、名稱與可直接給 `click_at` 的座標；會使先前的元素 ref 失效，伺服器不呼叫任何模型）；座標仍以回傳影像的像素為準，由伺服器自動映射回桌面座標，32×32 像素驗證仍比對原始解析度畫面。任何嘗試都會消耗憑證；輸入後應重新擷取，確認實際結果。輸入送出不代表任務完成。
 
 `app_launch` 預設停用，只有 MCP 程序設定 `AUTOGUI_ALLOW_LAUNCH=1` 時才會啟動既存的絕對路徑 `.exe`。Agent 適用的操作 Skill 隨包提供（內含效能與加速指引）；UI Automation 細節見 [UI Automation 指南](docs/ui-automation.md)，指定顯示器與選配驅動見 [虛擬顯示器指南](docs/virtual-display.md)。
 
@@ -349,18 +358,7 @@ The installer tests use isolated fixture directories and never touch the real pr
 
 ## 辨識效能
 
-0.2.0 的完整數字、量測方式與重現指令見 [效能量測](docs/performance.md)。下表為 1920×1080 合成影像、80×40 模板的中位數（毫秒），不含截圖 I/O 與 `Settings::pause`。這些是基準，不是任意畫面的延遲保證。
-
-| 搜尋 | 優化前 | 0.2.0 |
-|---|---:|---:|
-| 精確比對，RGB 雜訊／UI 圖樣 | 3.00 / 6.37 | 0.88 / 0.86 |
-| 精確比對，灰階 | 3.88 / 10.28 | 1.51 / 1.60 |
-| 信心 0.999，RGB | 248.5 | 25.1 |
-| 信心 0.9，灰階 | 118.8 | 16.1 |
-| 信心 0.95，RGB UI | 246.8 | 25.4 |
-| 截圖（主螢幕／400×300 區域／顯示器） | 未變 | 32.7／16.5／32.9 ms（xcap／GDI 限制） |
-
-重現：`pwsh scripts/bench.ps1`（`-Json` 輸出機器可讀格式）。信心比對請用 `LocateOptions::region` 縮小範圍，以降低截圖、搜尋時間與 FFT 記憶體。專案目標為 1080p 截圖 < 200 ms、≤ 80×40 模板精確比對 < 2 s。
+執行 `pwsh scripts/bench.ps1 -NoCapture -Json` 可量測合成影像辨識、啟動與 MCP 往返。移除 `-NoCapture` 會讀取桌面。歷史數據與量測方法見 [效能量測](docs/performance.md)。使用信心比對時，先用 `LocateOptions::region` 縮小搜尋範圍。專案目標為 1080p 截圖 < 200 ms、≤ 80×40 模板精確比對 < 2 s。
 
 ## Differences from PyAutoGUI
 
@@ -369,7 +367,7 @@ The installer tests use isolated fixture directories and never touch the real pr
 - Image misses return `Error::ImageNotFound`; use `try_locate_on_screen` for an optional result. `set_raise_image_not_found(false)` makes locate-all calls return an empty vector on misses.
 - `Screenshot` replaces Pillow images. Common raster formats are loaded and saved through the Rust `image` crate.
 - Message boxes are out of scope. Window control is available only on Windows.
-- Multi-monitor virtual-desktop coordinates and OCR are out of scope.
+- For multi-monitor input, use the display-specific tools described above. OCR is out of scope.
 
 ## License
 

@@ -1,5 +1,18 @@
 # Agent 安裝、MCP 與按需載入 DLL
 
+## 核對下載檔
+
+從[發行頁](https://github.com/urtiger101-tw/rsautogui/releases/latest)取得同一版本的安裝檔與 `SHA256SUMS.txt`。在下載目錄執行以下 PowerShell，使用 ZIP 時把第一行改成 ZIP 檔名。請在解壓縮之前核對，包內的同名檔案用來驗證個別檔案。
+
+```powershell
+$file = 'AutoGui-0.7.1-setup.exe'
+$entry = @(Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { ($_ -split '\s+', 2)[1] -eq $file })
+if ($entry.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne ($entry[0] -split '\s+')[0]) {
+    throw "SHA-256 mismatch or missing entry for $file"
+}
+"SHA-256 OK  $file"
+```
+
 ## 安裝
 
 解壓縮整包，執行 `install.cmd`，或執行 `AutoGui-<版本>-setup.exe`（見下方「Inno Setup 安裝程式」）。安裝程式會分別詢問要安裝 **Skill** 與 **MCP** 的 Agent：Skill 可填 `codex,claude,opencode,agy`，MCP 可填 `codex,claude,claude-desktop,opencode,agy`，各自任意組合；兩者留空就是只安裝程式。預設位置為 `%LOCALAPPDATA%\Programs\AutoGui`，不需要管理員權限、不修改 PATH 或 Agent 的批准規則。安裝後重新啟動所選 Agent。
@@ -19,7 +32,7 @@
 .\install.ps1 -NonInteractive
 ```
 
-安裝器只寫所選目的地；部分 Agent 本來就會讀取其他 Agent 的共享 Skill 目錄，選項無法禁止宿主這種探索行為。已存在的 `autogui-control` Skill 或 `autogui` MCP 設定會被保留並中止安裝，避免覆蓋自訂內容。
+安裝器只寫所選目的地；部分 Agent 本來就會讀取其他 Agent 的共享 Skill 目錄，選項無法禁止宿主這種探索行為。若同名 `autogui-control` Skill 目錄已有檔案，安裝會中止。請先備份並整理該目錄，或取消選取該 Skill。既有的 `autogui` MCP 項目則會保留，其他選項仍會安裝。若舊項目指向不同的 EXE，請核對後只更新該項目。
 
 | Agent | Skill 目錄 | MCP 設定 |
 |---|---|---|
@@ -33,7 +46,7 @@
 
 Codex 的 MCP 安裝需要本機 Codex CLI；其餘宿主只寫設定檔。JSONC 以局部插入保留既有註解、格式及其他項目。既有空檔或僅含空白的 JSON MCP 設定，在解析時視為 `{}`；原始 bytes 仍保留備份。若安裝後設定未被修改，解除安裝會逐 byte 還原空檔／空白，而非寫成 `null`；復原備份仍留在 `AutoGui.recovery-*`。
 
-解除安裝：執行安裝目錄內 `uninstall.ps1`。安裝器會備份要修改的 MCP 設定，並記錄安裝後雜湊。解除安裝只刪除未變更的自有檔案、還原未再變更的設定；使用者後來修改過的檔案會保留並明確提示。備份包含原設定，僅留在本機，不會放入發行包。完整解除安裝後，原始設定備份移至程式目錄旁的 `.recovery-<id>` 目錄，讓原位置可重新安裝。升級前先解除安裝；若仍有自行修改的內容，整理後再安裝。
+若要解除安裝 ZIP 版本，請執行安裝目錄內的 `uninstall.ps1`。安裝器會備份要修改的 MCP 設定，並記錄安裝後雜湊。解除安裝只刪除未變更的自有檔案、還原未再變更的設定；使用者後來修改過的檔案會保留並明確提示。備份包含原設定，僅留在本機，不會放入發行包。完整解除安裝後，原始設定備份移至程式目錄旁的 `.recovery-<id>` 目錄，讓原位置可重新安裝。升級前先解除安裝；若仍有自行修改的內容，整理後再安裝。
 
 ## Inno Setup 安裝程式
 
@@ -45,24 +58,24 @@ Codex 的 MCP 安裝需要本機 Codex CLI；其餘宿主只寫設定檔。JSONC
 
 ```powershell
 # 只安裝程式
-.\AutoGui-0.7.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\AutoGui-0.7.1-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # 為 Claude Code 安裝 Skill 與 MCP，為 Codex 只安裝 Skill，並記錄安裝日誌
-.\AutoGui-0.7.0-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="skill\claude,mcp\claude,skill\codex" /LOG="$env:TEMP\autogui-setup.log"
+.\AutoGui-0.7.1-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="skill\claude,mcp\claude,skill\codex" /LOG="$env:TEMP\autogui-setup.log"
 ```
 
-升級：安裝前會先執行既有程式目錄內的 `uninstall.ps1`（靜默安裝也一樣），依清單移除未變更的檔案並還原 MCP 設定，再安裝新版。若仍有使用者修改過的檔案，該腳本會保留它們並中止安裝；關閉使用 `autogui-control.exe` 的 Agent 後重試，修改內容不會被覆蓋。
+升級：安裝前會先執行既有程式目錄內的 `uninstall.ps1`（靜默安裝也一樣），依清單移除未變更的檔案並還原 MCP 設定，再安裝新版。若解除安裝後仍有清單與保留檔案，互動安裝會詢問是否把舊程式目錄移到同層的 `AutoGui.preserved-<時間戳>` 再繼續。靜默安裝預設停止，確定要移走並保留舊目錄時可加 `/PRESERVELEFTOVERS=1`。若無法移動，請先關閉使用 AutoGui 的 Agent 和 MCP 主機。
 
 解除安裝：使用「應用程式」中的 AutoGui，或執行 `%LOCALAPPDATA%\Programs\AutoGui.setup\unins000.exe /VERYSILENT`。只移除仍與安裝時雜湊相符的檔案、還原 MCP 設定；使用者修改過的檔案與 `AutoGui.recovery-*` 備份會保留並提示。
 
-Codex MCP 註冊使用已安裝的 codex CLI（`codex mcp add`）。安裝程式依序嘗試目前 PATH、系統與使用者 PATH、`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`，採用第一個能讀出設定的 CLI，因此無法執行的啟動 shim 會被略過；也可用 `install.ps1 -CodexPath <codex.exe>` 指定。找不到可用的 CLI、`mcp add` 失敗或 Codex 已有 `autogui` 項目時，只略過 Codex，其餘照常安裝並顯示提示，提示中附有之後手動註冊的指令。`install.cmd` 與 zip 路徑仍可使用，行為相同。
+Codex MCP 註冊使用已安裝的 codex CLI（`codex mcp add`）。安裝程式依序嘗試目前 PATH、系統與使用者 PATH、`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`，採用第一個能讀出設定的 CLI，因此無法執行的啟動 shim 會被略過；也可用 `install.ps1 -CodexPath <codex.exe>` 指定。找不到可用的 CLI、`mcp add` 未變更設定或 Codex 已有 `autogui` 項目時，只略過 Codex，其餘照常安裝並顯示提示，若需補登，可執行 `codex mcp add autogui -- "<安裝路徑>\autogui-control.exe" mcp`。若 `mcp add` 改動設定後失敗，安裝器會回復此次安裝，還原原有的 `config.toml` 或移除這次新建的檔案。安裝期間請避免同時編輯設定。
 
-建置安裝程式（需要 Inno Setup 6）：
+建置安裝程式時請使用支援 `RedirectionGuard` 的 Inno Setup 6。以下指令會先建置，再產生 ZIP 與安裝程式。
 
 ```powershell
-.\scripts\package.ps1 -SkipBuild -Installer
+.\scripts\package.ps1 -Installer
 ```
 
-版本取自根目錄 `Cargo.toml`；輸出 `dist\AutoGui-<版本>-setup.exe` 並顯示 SHA-256。ISCC.exe 依序尋找 `-IsccPath`、`$env:ISCC`、`%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe`、`%ProgramFiles%\Inno Setup 6\ISCC.exe`、`%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`，最後是 PATH 上的 `iscc`；找不到時在建置前失敗。
+預設建置目錄為 `target`，可用 `-TargetDir` 指定另一個目錄。已建置本次原始碼時才使用 `-SkipBuild`。腳本會比對 EXE、DLL 與工作區版本，無法分辨同版號的不同提交。版本取自根目錄 `Cargo.toml`；輸出 `dist\AutoGui-<版本>-setup.exe` 並顯示 SHA-256。ISCC.exe 依序尋找 `-IsccPath`、`$env:ISCC`、`%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe`、`%ProgramFiles%\Inno Setup 6\ISCC.exe`、`%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`，最後是 PATH 上的 `iscc`；找不到時在建置前失敗。
 
 隔離測試：`tests\inno-setup.ps1 -PackageRoot <payload>` 以測試用 AppId 編譯，只安裝到 `.agent\inno-test-*\program`，不選任何 Agent 任務，完成後解除安裝。
 
@@ -82,27 +95,26 @@ $exe = "$env:LOCALAPPDATA\Programs\AutoGui\autogui-control.exe"
 
 `autogui-control.exe` 是小型啟動程式與 MCP 協定端點。`--help`、MCP `initialize`、`ping`、`tools/list` 不載入 `autogui_runtime.dll`。第一次 `tools/call` 才載入 DLL；CLI 的實際控制命令也會載入。DLL 在該程序存續期間共用，結束連線時釋放暫停租約，模組本身保持映射至程序結束，以保護 Rust TLS/背景清理。
 
-DLL 包含完整截圖、圖片格式、精確/相似度辨識、Win32、鍵鼠及螢幕保護程式功能；沒有移除圖片格式。不是每張圖片再載入一份 DLL，也沒有從網路下載模組。EXE 只從自身旁邊以絕對路徑載入 DLL，依賴搜尋限制在 DLL 目錄與 Windows System32。不要單獨搬移 EXE。
+DLL 支援截圖、PNG／JPEG／BMP 圖片、精確與相似度辨識、Win32、鍵鼠及螢幕保護程式。也能讀取二進位 PPM P6。DLL 在程序內共用，無須從網路下載模組。EXE 只從自身旁邊以絕對路徑載入 DLL，依賴搜尋限制在 DLL 目錄與 Windows System32。不要單獨搬移 EXE。
 
 Release 使用 opt-level=s、Thin LTO、單一 codegen unit、移除符號；辨識核心與 rustfft 維持 opt-level=3；保留 panic unwind，讓鍵鼠與暫停 RAII 清理可執行。EXE 大小與 EXE+DLL 總大小分開量測。來源建置：
 
 ```powershell
 cargo build --release --workspace --all-features --locked
-.\scripts\package.ps1 -SkipBuild
-.\scripts\package.ps1 -SkipBuild -Installer
+.\scripts\package.ps1 -SkipBuild  # 僅產生 ZIP，若要同時產生安裝程式，請加 -Installer
 ```
 
 ## MCP
 
 命令：`autogui-control.exe mcp`，stdio newline JSON-RPC，stdout 僅協定訊息、stderr 診斷，沒有 TCP 連接埠。支援 2024-11-05、2025-03-26、2025-06-18、2025-11-25 版本。先 initialize，再送 notifications/initialized。工具 schema 在 `mcp-tools.json`，也可用 `mcp tools --format` 匯出為 Anthropic 或 OpenAI 格式。工具失敗時回傳 `isError: true`，`structuredContent` 內含 `code`、`message`、`hint` 與 `retryable`。
 
-提供 29 個工具：`session_status`、`displays_list`、`display_capture`、`window_to_display`、`windows_list`、`window_find`、`window_control`、`window_wait`、`app_launch`、`ui_snapshot`、`ui_click`、`ui_set_value`、`ui_wait`、`capture`、`locate`、`click_image`、`wait_change`、`click_at`、`pointer_move`、`drag`、`drag_path`、`cursor_position`、`scroll`、`type_text`、`paste_text`、`hotkey`、`vision_ask`、`run`、`screensaver`。自動切換視窗與視覺委派模型見 [vision.md](vision.md)。UI Automation 用法見 [ui-automation.md](ui-automation.md)。按 Ctrl+Alt+F12 會讓此連線停止接受輸入，直到 MCP 重新啟動。清單回傳連線專用 target／display；重新列舉會使同類舊參照失效。擷取回傳 PNG image content，不要求宿主另讀本機檔案。輸入送出後仍須確認 App 的實際結果。指定顯示器與選配驅動見 [虛擬顯示器指南](virtual-display.md)。
+提供 29 個工具：`session_status`、`displays_list`、`display_capture`、`window_to_display`、`windows_list`、`window_find`、`window_control`、`window_wait`、`app_launch`、`ui_snapshot`、`ui_click`、`ui_set_value`、`ui_wait`、`capture`、`locate`、`click_image`、`wait_change`、`click_at`、`pointer_move`、`drag`、`drag_path`、`cursor_position`、`scroll`、`type_text`、`paste_text`、`hotkey`、`vision_ask`、`run`、`screensaver`。自動切換視窗與視覺委派模型見 [vision.md](vision.md)。UI Automation 用法見 [ui-automation.md](ui-automation.md)。按 Ctrl+Alt+F12 會讓此連線停止接受輸入，直到 MCP 重新啟動。清單回傳連線專用 target／display；重新列舉會使同類舊參照失效。擷取預設回傳 PNG，也可指定 JPEG，不要求宿主另讀本機檔案。輸入送出後仍須確認 App 的實際結果。指定顯示器與選配驅動見 [虛擬顯示器指南](virtual-display.md)。
 
 `pointer_move`、`drag` 與 `click_at` 共用截圖憑證（`capture` 或 `display_capture` 回傳的 `capture_id`）與截圖內座標。`click_at` 另可指定 `button`（`left`／`right`／`middle`）與 `clicks`（1–3）；`drag` 另有 `to_x`、`to_y`、`button` 與 `duration_ms`（0–5000，預設 300）。`display_capture` 的憑證可用於螢幕層級的指標操作，此時 `target` 與 `display` 須擇一。`cursor_position` 為唯讀。`window_wait` 等待 `present`、`absent` 或 `foreground`（timeout 最多 30 秒）。`windows_list` 可用 `process`、`foreground`、`titled_only` 篩選，回傳 `pid`、`process` 與 `class`。`hotkey` 會先驗證按鍵名稱，再啟用目標視窗，可用 `presses`（1–50）重複。`app_launch` 預設停用；MCP 程序需設定 `AUTOGUI_ALLOW_LAUNCH=1`，且只接受既存的絕對路徑 `.exe`。
 
 每行最大 1 MiB，超過的那一行會被丟棄並回傳 `-32600`（`message exceeds 1 MiB`，id 為 null），連線保持；待處理佇列 16 筆，滿載時回傳 Server busy，保持連線；讀取端產生的錯誤（解析錯誤、重複 id、busy、過長；id 僅在字串或整數時回傳，否則為 null）與一般回覆走同一佇列，不會搶在較早請求的回覆之前，且不計入 16 筆請求上限；佇列總項數上限 1024，達上限時讀取端仍會處理 `notifications/cancelled` 與 EOF，只暫存（最多 16 筆）需要回覆的項目。搜尋 timeout 最大 30 秒，文字最大 4096 個 Unicode scalar；每段最多 32 個字元，段前檢查取消、EOF 及前景，底層逐字 fail-safe 保留。單次原生呼叫/辨識不能中途撤回，段內失焦可能已有部分文字送出。序列處理桌面輸入，避免多工具互相搶焦點。暫停以專屬子程序持有租約，MCP 消失時管線 EOF 觸發還原；強制終止 helper 後，可由 durable journal 與 `screensaver resume` 恢復。
 
-`click_at {target,capture_id,x,y}` 與 `scroll {target,capture_id,x,y,clicks,horizontal?}` 使用最近一次 `capture` 的 PNG 相對座標及一次性憑證（60 秒過期）。任何嘗試均消耗憑證；其他工具呼叫除 `session_status` 外亦使憑證失效，請操作後重新擷取。輸入前後檢查目標、前景、視窗／顯示器幾何、游標及點周圍最多 32×32 像素。hover 變色時先重新擷取；局部範圍外與最後檢查後的畫面變化仍須由操作者確認。詳見[座標操作說明](recognition-app-control.md#mcp-截圖座標操作與長文字)。
+`click_at {target,capture_id,x,y}` 與 `scroll {target,capture_id,x,y,clicks,horizontal?}` 使用最近一次 `capture` 的回傳影像相對座標及一次性憑證（60 秒過期）。座標操作嘗試會消耗憑證。`session_status`、`cursor_position` 與 `wait_change` 保留憑證，`run` 依各步工具的規則處理。畫面變更後請重新擷取。輸入前後檢查目標、前景、視窗／顯示器幾何、游標及點周圍最多 32×32 像素。hover 變色時先重新擷取；局部範圍外與最後檢查後的畫面變化仍須由操作者確認。詳見[座標操作說明](recognition-app-control.md#mcp-截圖座標操作與長文字)。
 
 ## 操作提示視窗與動作紀錄
 
@@ -116,7 +128,7 @@ cargo build --release --workspace --all-features --locked
 
 ## Windows API
 
-`window`/`window_control` 使用 `EnumWindows`、`GetWindowTextW`、`SetForegroundWindow`、`ShowWindow`、`SetWindowPos`、`PostMessageW(WM_CLOSE)`。`move`/`resize` 讀回幾何；Window 保存 HWND 的原程序/執行緒身分。一般鍵鼠透過 Enigo 使用 Win32 輸入；指定顯示器的點擊使用 `SendInput` 的 `MOUSEEVENTF_VIRTUALDESK`。預設主螢幕，可明確指定實體／虛擬顯示器，座標為桌面實體像素；不提供 OCR、UI Automation 控制樹、任意 SendMessage 或提權/解鎖。
+`window`/`window_control` 使用 `EnumWindows`、`GetWindowTextW`、`SetForegroundWindow`、`ShowWindow`、`SetWindowPos`、`PostMessageW(WM_CLOSE)`。`move`/`resize` 讀回幾何；Window 保存 HWND 的原程序/執行緒身分。一般鍵鼠透過 Enigo 使用 Win32 輸入；指定顯示器的點擊使用 `SendInput` 的 `MOUSEEVENTF_VIRTUALDESK`。預設主螢幕，可明確指定實體／虛擬顯示器，座標為桌面實體像素；需要無障礙樹時請使用 `ui_snapshot` 或 CLI 的 `ui snapshot`。不提供 OCR、任意 SendMessage 或提權解鎖。
 
 `hide` 後視窗不在可見清單；MCP 可用保留的 target 執行 `show`。CLI 以可見標題搜尋，因此不要用 CLI hide 後期待同一標題搜尋能找回；優先用 MCP 操作 hide/show。
 

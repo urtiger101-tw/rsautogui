@@ -78,13 +78,13 @@ drop(held); // 反序釋放修飾鍵
 
 ## MCP 截圖座標操作與長文字
 
-`capture {target,display?,max_width?}` 回傳 PNG、桌面範圍 `region`、圖片尺寸 `image`、縮放比 `scale` 與 `capture_id`。`max_width`（256–16384）會等比例縮小回傳的 PNG，以節省模型的圖片 token；`display_capture` 也支援此參數。縮小後指標工具仍使用縮小後 PNG 的座標，伺服器會換算回桌面像素，32×32 像素檢查仍以原解析度進行。小而密集的目標請用原解析度。觀察圖片後可直接呼叫：
+`capture {target,display?,max_width?}` 回傳影像（預設 PNG，可指定 `format:"jpeg"`）、桌面範圍 `region`、圖片尺寸 `image`、縮放比 `scale` 與 `capture_id`。`max_width`（256–16384）會等比例縮小回傳的影像，以節省模型的圖片 token；`display_capture` 也支援此參數。縮小後指標工具仍使用縮小後影像的座標，伺服器會換算回桌面像素，32×32 像素檢查仍以原解析度進行。小而密集的目標請用原解析度。觀察圖片後可直接呼叫：
 
 ```json
 {"name":"click_at","arguments":{"target":"w1-0","capture_id":"c1","x":120,"y":80}}
 ```
 
-target／capture_id 必須取自當次連線的真實回應；`x/y` 是 PNG 左上角起算的相對座標，右、下邊界不包含在內。若需捲動，改用 `scroll` 並加 `clicks:-3`（往下）；`horizontal:true` 時正數往右。每次嘗試都消耗憑證，60 秒後過期；新截圖或其他工具（`session_status`、`cursor_position` 除外）會使舊憑證失效。`display_capture` 也回傳 `capture_id`，是不綁視窗的螢幕層級憑證，僅能搭配 `display`（不可用 `target`）呼叫；它驗證時效、顯示器、32×32 像素與游標，但不驗證前景或游標下的視窗，只應用於桌面、工作列等沒有單一目標視窗的情況。視窗憑證與螢幕憑證不可互用。
+target／capture_id 必須取自當次連線的真實回應；`x/y` 是回傳影像左上角起算的相對座標，右、下邊界不包含在內。若需捲動，改用 `scroll` 並加 `clicks:-3`（往下）；`horizontal:true` 時正數往右。每次嘗試都消耗憑證，60 秒後過期；新截圖會取代舊憑證。`session_status`、`cursor_position`、`wait_change` 保留憑證，`run` 依各步工具的規則處理，其他工具會讓舊憑證失效。`display_capture` 也回傳 `capture_id`，是不綁視窗的螢幕層級憑證，僅能搭配 `display`（不可用 `target`）呼叫；它驗證時效、顯示器、32×32 像素與游標，但不驗證前景或游標下的視窗，只應用於桌面、工作列等沒有單一目標視窗的情況。視窗憑證與螢幕憑證不可互用。
 
 ### 其他指標與等待工具
 

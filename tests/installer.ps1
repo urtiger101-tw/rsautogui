@@ -8,6 +8,8 @@ $profile=Join-Path $fixture 'profile'
 $install=Join-Path $fixture 'program'
 New-Item -ItemType Directory -Path $profile -Force | Out-Null
 function Assert($Condition,[string]$Message) { if (-not $Condition) { throw $Message } }
+Assert (Test-Path -LiteralPath (Join-Path $PackageRoot 'LICENSE')) 'Package lacks the MIT license'
+Assert (-not (Test-Path -LiteralPath (Join-Path $PackageRoot 'skills\autogui-control\runtime.json'))) 'Package contains local Skill configuration'
 $utf8=New-Object System.Text.UTF8Encoding($false)
 $originals=@{
     '.claude.json' = '{"theme":"dark","mcpServers":{"fixture":{"command":"not-started"}}}'
@@ -247,7 +249,13 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $fakeCodex) -Force | Out-
 [IO.File]::WriteAllText($fakeCodex,"@echo off`r`nif `"%2`"==`"list`" (echo [] & exit /b 0)`r`nexit /b 1`r`n",(New-Object System.Text.ASCIIEncoding))
 $brokenCodex=Join-Path $fixture 'fake-codex\broken.cmd'
 [IO.File]::WriteAllText($brokenCodex,"@exit /b 1`r`n",(New-Object System.Text.ASCIIEncoding))
-foreach($case in @(@{Name='no-cli';Cli=$brokenCodex;Pattern='no working codex CLI'},@{Name='add-fails';Cli=$fakeCodex;Pattern='mcp add'' failed'})) {
+$noopCodex=Join-Path $fixture 'fake-codex\noop.cmd'
+[IO.File]::WriteAllText($noopCodex,"@echo []`r`n@exit /b 0`r`n",[Text.Encoding]::ASCII)
+foreach($case in @(
+    @{Name='no-cli';Cli=$brokenCodex;Pattern='no working codex CLI'},
+    @{Name='add-fails';Cli=$fakeCodex;Pattern='mcp add'' failed'},
+    @{Name='add-noop';Cli=$noopCodex;Pattern='did not update config.toml'}
+)) {
     $codexProfile=Join-Path $fixture ("profile-codex-"+$case.Name)
     $codexInstall=Join-Path $fixture ("program-codex-"+$case.Name)
     $codexToml=Join-Path $codexProfile '.codex\config.toml'
@@ -263,6 +271,46 @@ foreach($case in @(@{Name='no-cli';Cli=$brokenCodex;Pattern='no working codex CL
     Assert (-not (Test-Path -LiteralPath (Join-Path $codexInstall '.install\backups\codex.original'))) "Codex $($case.Name) left a backup"
     &(Join-Path $codexInstall 'uninstall.ps1')
     Assert ([IO.File]::ReadAllText($codexToml) -ceq "model = 'kept'`n") "Codex $($case.Name) uninstall changed config.toml"
+}
+# A failed add can leave a partial write, a new file, or no file at all.
+$partialCli=Join-Path $fixture 'fake-codex\partial.ps1'
+@'
+if ($args[1] -eq 'list') { '[]'; exit 0 }
+if ($args[1] -ne 'add') { exit 2 }
+$config=Join-Path $env:CODEX_HOME 'config.toml'
+if (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'simulate-delete')) {
+    Remove-Item -LiteralPath $config
+} else {
+    [IO.File]::AppendAllText($config, "[mcp_servers.autogui]")
+}
+exit 1
+'@ | Set-Content -LiteralPath $partialCli -Encoding ASCII
+foreach ($case in 'overwrite','create','delete') {
+    $profileDir=Join-Path $fixture "profile-partial-$case"
+    $programDir=Join-Path $fixture "program-partial-$case"
+    $codexDir=Join-Path $profileDir '.codex'
+    $config=Join-Path $codexDir 'config.toml'
+    New-Item -ItemType Directory -Path $codexDir -Force | Out-Null
+    if ($case -ne 'create') {
+        [IO.File]::WriteAllText($config, "# preserve bytes`r`n", [Text.Encoding]::UTF8)
+        $before=(Get-FileHash -LiteralPath $config).Hash
+    }
+    if ($case -eq 'delete') { New-Item -ItemType File -Path (Join-Path $codexDir 'simulate-delete') | Out-Null }
+    $failed=$false
+    try {
+        & (Join-Path $PackageRoot 'install.ps1') -HomeDirectory $profileDir -InstallDir $programDir -McpHosts claude,codex -CodexPath $partialCli -NonInteractive
+    } catch {
+        if ($_.Exception.Message -notmatch 'Codex MCP registration failed') { throw }
+        $failed=$true
+    }
+    Assert $failed "Partial Codex $case unexpectedly succeeded"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $programDir 'autogui-control.exe'))) "Partial $case left program files"
+    Assert (-not (Test-Path -LiteralPath (Join-Path $profileDir '.claude.json'))) "Partial $case left Claude registration"
+    if ($case -eq 'create') {
+        Assert (-not (Test-Path -LiteralPath $config)) 'Partial add left a new Codex config'
+    } else {
+        Assert ((Get-FileHash -LiteralPath $config).Hash -eq $before) "Partial $case did not restore config.toml bytes"
+    }
 }
 # Fallback order: a codex on PATH that cannot run is skipped for the next candidate.
 $shimDir=Join-Path $fixture 'fake-codex\shim'

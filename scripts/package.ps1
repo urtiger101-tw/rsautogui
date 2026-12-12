@@ -1,6 +1,6 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([string]$OutputDir, [switch]$SkipBuild, [switch]$Installer, [string]$IsccPath)
+param([string]$OutputDir, [switch]$SkipBuild, [switch]$Installer, [string]$IsccPath, [string]$TargetDir)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 # The version lives once in the root [workspace.package]; every member must inherit it.
@@ -37,21 +37,42 @@ function Find-Iscc {
 # Resolve the compiler before the slow build so a missing tool fails early.
 $iscc = if ($Installer) { Find-Iscc } else { $null }
 if (-not $OutputDir) { $OutputDir = Join-Path $repo ('dist\autogui-agent-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
-$OutputDir = [IO.Path]::GetFullPath($OutputDir)
+# Resolve relative paths against the caller's PowerShell location before changing it.
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 if (Test-Path -LiteralPath $OutputDir) { throw "Output already exists: $OutputDir" }
+if (Test-Path -LiteralPath "$OutputDir.zip") { throw "Archive already exists: $OutputDir.zip" }
+if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
+$TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 if (-not $SkipBuild) {
     Push-Location $repo
-    try { & cargo build --release --workspace --all-features --locked; if ($LASTEXITCODE -ne 0) { throw 'Build failed' } }
+    try { & cargo build --release --workspace --all-features --locked --target-dir $TargetDir; if ($LASTEXITCODE -ne 0) { throw 'Build failed' } }
     finally { Pop-Location }
+}
+# A previous build may still be present, especially with -SkipBuild.
+$release = Join-Path $TargetDir 'release'
+$launcher = Join-Path $release 'autogui-control.exe'
+$info = & $launcher --version --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $info.version -cne $version) {
+    throw "Expected launcher $version in $release, found '$($info.version)'. Rebuild without -SkipBuild."
+}
+$runtime = & $launcher __runtime-version
+if ($LASTEXITCODE -ne 0 -or $runtime -cne $version) {
+    throw "Expected runtime $version in $release, found '$runtime'. Rebuild without -SkipBuild."
 }
 New-Item -ItemType Directory -Path $OutputDir | Out-Null
 foreach ($name in @('autogui-control.exe','autogui_runtime.dll')) {
-    Copy-Item -LiteralPath (Join-Path $repo "target\release\$name") -Destination $OutputDir
+    Copy-Item -LiteralPath (Join-Path $release $name) -Destination $OutputDir
 }
 foreach ($name in @('install.ps1','uninstall.ps1','install.cmd','ConfigEditor.cs')) {
     Copy-Item -LiteralPath (Join-Path $repo "installer\$name") -Destination $OutputDir
 }
-Copy-Item -LiteralPath (Join-Path $repo 'skills') -Destination $OutputDir -Recurse
+# Never ship local runtime.json, backups, or other unlisted Skill files.
+foreach ($name in @('SKILL.md','agents\openai.yaml','references\cli.md')) {
+    $relative = "skills\autogui-control\$name"
+    $dest = Join-Path $OutputDir $relative
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repo $relative) -Destination $dest
+}
 New-Item -ItemType Directory -Path (Join-Path $OutputDir 'docs') | Out-Null
 foreach ($name in @('agent-installation.md','recognition-app-control.md','screensaver.md','virtual-display.md','headless.md','performance.md','ui-automation.md','vision.md')) {
     Copy-Item -LiteralPath (Join-Path $repo "docs\$name") -Destination (Join-Path $OutputDir 'docs')
@@ -62,6 +83,7 @@ foreach ($name in @('virtual-display.ps1','rdp-to-console.ps1')) {
 }
 Copy-Item -LiteralPath (Join-Path $repo 'crates\protocol\src\tools.json') -Destination (Join-Path $OutputDir 'docs\mcp-tools.json')
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $OutputDir
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $OutputDir
 $files = @(Get-ChildItem -LiteralPath $OutputDir -Recurse -File | ForEach-Object {
     @{path=$_.FullName.Substring($OutputDir.Length + 1);sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash;bytes=$_.Length}
 })

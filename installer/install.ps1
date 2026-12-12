@@ -241,17 +241,27 @@ try {
         if ($change.Host -eq 'codex') {
             $run = InvokeCodex $codexCommand @('mcp','add','autogui','--',$exe,'mcp')
             $after = if (Test-Path -LiteralPath $change.Path) { Hash $change.Path } else { $null }
-            if (-not $run.Ok -and $after -eq $current) {
+            if ($after -eq $current) {
                 # Nothing was written: skip Codex only and keep the rest of the installation.
                 if ($backup) { Remove-Item -LiteralPath $backup -Force }
                 $McpHosts = @($McpHosts | Where-Object { $_ -ne 'codex' })
-                Warn "Codex MCP not registered: '$codexCommand mcp add' failed. $codexHint"
+                $reason = if ($run.Ok) { 'did not update config.toml' } else { 'failed' }
+                Warn "Codex MCP not registered: '$codexCommand mcp add' $reason. $codexHint"
                 continue
             }
+            if ($null -eq $after) {
+                # Restore a removed file without overwriting a concurrent replacement.
+                [IO.File]::Copy($backup, $change.Path, $false)
+                throw 'Codex MCP registration failed: config.toml was removed. Restored the backup; rolling back.'
+            }
+            # Record even a failed write. Uninstall checks this exact hash before rollback.
+            [void]$records.Add(@{path=$change.Path;sha256=$after;backup=$backup})
+            SaveManifest
             if (-not $run.Ok) { throw 'Codex MCP registration failed after changing config.toml; rolling back.' }
+            continue
         }
         try {
-            if ($change.Host -ne 'codex') { WriteUtf8 $change.Path $change.Text }
+            WriteUtf8 $change.Path $change.Text
         } finally {
             if (Test-Path -LiteralPath $change.Path) {
                 [void]$records.Add(@{path=$change.Path;sha256=(Hash $change.Path);backup=$backup})
