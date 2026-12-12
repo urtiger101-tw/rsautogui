@@ -37,11 +37,12 @@ function Find-Iscc {
 # Resolve the compiler before the slow build so a missing tool fails early.
 $iscc = if ($Installer) { Find-Iscc } else { $null }
 if (-not $OutputDir) { $OutputDir = Join-Path $repo ('dist\autogui-agent-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
-$OutputDir = [IO.Path]::GetFullPath($OutputDir)
+# Resolve relative paths against the caller's PowerShell location before changing it.
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 if (Test-Path -LiteralPath $OutputDir) { throw "Output already exists: $OutputDir" }
 if (Test-Path -LiteralPath "$OutputDir.zip") { throw "Archive already exists: $OutputDir.zip" }
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
-$TargetDir = [IO.Path]::GetFullPath($TargetDir)
+$TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 if (-not $SkipBuild) {
     Push-Location $repo
     try { & cargo build --release --workspace --all-features --locked --target-dir $TargetDir; if ($LASTEXITCODE -ne 0) { throw 'Build failed' } }

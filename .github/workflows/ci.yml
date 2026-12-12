@@ -65,7 +65,9 @@ jobs:
       - name: Package and test isolated installer profiles
         shell: powershell
         run: |
-          ./scripts/package.ps1 -SkipBuild -OutputDir dist/ci
+          Push-Location scripts
+          try { ./package.ps1 -SkipBuild -TargetDir ../target -OutputDir ../dist/ci }
+          finally { Pop-Location }
           ./tests/installer.ps1 -PackageRoot dist/ci
 
       # Sends no input: checks lazy DLL loading, JSON-RPC errors, the tool

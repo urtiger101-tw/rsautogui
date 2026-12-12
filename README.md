@@ -106,7 +106,7 @@ CLI 的結束碼可用於腳本判斷，失敗時 stderr 會說明原因（搭�
 
 ## Windows Agent 套件：按需載入 DLL、MCP、Skills
 
-完整功能保留在 `autogui_runtime.dll`，搭配小型 `autogui-control.exe`。Help、MCP 初始化及工具列舉不載入 DLL，第一次執行控制工具時才載入。圖片檔支援 PNG、JPEG、BMP。Release 同時使用大小最佳化、Thin LTO 與符號移除，辨識核心及 FFT 維持效能最佳化，並保留 unwind 清理。
+完整功能保留在 `autogui_runtime.dll`，搭配小型 `autogui-control.exe`。Help、MCP 初始化及工具列舉不載入 DLL，第一次執行控制工具時才載入。圖片檔支援 PNG、JPEG、BMP，也能讀取二進位 PPM P6。Release 同時使用大小最佳化、Thin LTO 與符號移除，辨識核心及 FFT 維持效能最佳化，並保留 unwind 清理。
 
 發行包解壓縮後執行 `install.cmd`，或執行 `AutoGui-<版本>-setup.exe`（Inno Setup 每位使用者安裝程式，見下節），可分別選擇安裝 **Skill**（Codex、Claude Code、OpenCode、AGY）與 **MCP**（再加上 Claude Desktop），也能只安裝程式或自訂 Skill 目錄。安裝器備份既有設定；解除安裝保護後續修改。不要將 EXE 與 DLL 分開移動。
 

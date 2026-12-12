@@ -95,7 +95,7 @@ $exe = "$env:LOCALAPPDATA\Programs\AutoGui\autogui-control.exe"
 
 `autogui-control.exe` 是小型啟動程式與 MCP 協定端點。`--help`、MCP `initialize`、`ping`、`tools/list` 不載入 `autogui_runtime.dll`。第一次 `tools/call` 才載入 DLL；CLI 的實際控制命令也會載入。DLL 在該程序存續期間共用，結束連線時釋放暫停租約，模組本身保持映射至程序結束，以保護 Rust TLS/背景清理。
 
-DLL 支援截圖、PNG／JPEG／BMP 圖片、精確與相似度辨識、Win32、鍵鼠及螢幕保護程式。不是每張圖片再載入一份 DLL，也沒有從網路下載模組。EXE 只從自身旁邊以絕對路徑載入 DLL，依賴搜尋限制在 DLL 目錄與 Windows System32。不要單獨搬移 EXE。
+DLL 支援截圖、PNG／JPEG／BMP 圖片、精確與相似度辨識、Win32、鍵鼠及螢幕保護程式。也能讀取二進位 PPM P6。DLL 在程序內共用，無須從網路下載模組。EXE 只從自身旁邊以絕對路徑載入 DLL，依賴搜尋限制在 DLL 目錄與 Windows System32。不要單獨搬移 EXE。
 
 Release 使用 opt-level=s、Thin LTO、單一 codegen unit、移除符號；辨識核心與 rustfft 維持 opt-level=3；保留 panic unwind，讓鍵鼠與暫停 RAII 清理可執行。EXE 大小與 EXE+DLL 總大小分開量測。來源建置：
 
