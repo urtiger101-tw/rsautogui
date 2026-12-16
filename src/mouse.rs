@@ -171,25 +171,42 @@ impl AutoGui {
         interval: Duration,
         button: MouseButton,
     ) -> Result<()> {
-        if x.is_some() != y.is_some() {
-            return Err(Error::InvalidArgument(
-                "x and y must both be set or both omitted",
-            ));
-        }
-        self.before_action()?;
-        match (x, y) {
+        let point = match (x, y) {
             (Some(x), Some(y)) => {
-                self.animate_move(Point::new(x, y), Duration::ZERO, tween::linear)?;
+                self.before_action()?;
+                let point = Point::new(x, y);
+                self.backend.move_mouse(point)?;
+                point
             }
-            (None, None) => {}
+            (None, None) => self.checked_position()?,
             _ => {
                 return Err(Error::InvalidArgument(
                     "x and y must both be set or both omitted",
                 ));
             }
-        }
+        };
+        self.click_checked(point, clicks, interval, button, |_| Ok(()))
+    }
+
+    /// Click without moving the cursor. Before each press, call `guard` with
+    /// the number of completed clicks, then check the stop key, fail-safe
+    /// and exact position. An error stops the sequence without replaying it.
+    /// Like all desktop input, verification and delivery are not atomic.
+    pub fn click_checked(
+        &mut self,
+        point: Point,
+        clicks: u32,
+        interval: Duration,
+        button: MouseButton,
+        mut guard: impl FnMut(u32) -> Result<()>,
+    ) -> Result<()> {
         for i in 0..clicks {
-            self.before_action()?;
+            guard(i)?;
+            if self.checked_position()? != point {
+                return Err(Error::InvalidArgument(
+                    "cursor moved off target; inspect the result before any further input",
+                ));
+            }
             self.backend.button(button, true)?;
             self.backend.button(button, false)?;
             if i + 1 < clicks && !interval.is_zero() {
@@ -254,7 +271,7 @@ impl AutoGui {
     /// Windows has one shared cursor/focus across physical and virtual monitors.
     pub fn click_display(&mut self, display: &Display, point: Point) -> Result<()> {
         self.move_to_display(display, point)?;
-        self.click()
+        self.click_checked(point, 1, Duration::ZERO, MouseButton::Left, |_| Ok(()))
     }
 
     /// Move the shared cursor to an explicit display point without clicking.
@@ -321,6 +338,47 @@ mod tests {
         let mut g = AutoGui::with_fake(FakeBackend::new(width, height));
         g.settings_mut().pause = Duration::ZERO;
         g
+    }
+
+    #[test]
+    fn checked_click_never_repositions_or_accepts_an_adjacent_pixel() {
+        let backend = FakeBackend::new(200, 100);
+        let events = backend.shared_events();
+        let mut gui = AutoGui::with_fake(backend);
+        let result = gui.click_checked(
+            Point::new(99, 50),
+            1,
+            Duration::ZERO,
+            MouseButton::Left,
+            |_| Ok(()),
+        );
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guard_is_checked_between_complete_click_pairs() {
+        let backend = FakeBackend::new(200, 100);
+        let events = backend.shared_events();
+        let mut gui = AutoGui::with_fake(backend);
+        let result = gui.click_checked(
+            Point::new(100, 50),
+            3,
+            Duration::ZERO,
+            MouseButton::Right,
+            |sent| {
+                if sent == 1 {
+                    Err(Error::Stopped)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(result, Err(Error::Stopped)));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["button Right down", "button Right up"]
+        );
     }
 
     #[test]

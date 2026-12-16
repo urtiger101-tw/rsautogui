@@ -29,6 +29,65 @@ use super::com::{Com, action_error, cached, cached_bool, com_error};
 /// A walk stops expanding (and reports truncation) after this long.
 const WALK_BUDGET: Duration = Duration::from_secs(8);
 
+/// A top-level HWND match alone cannot detect a sibling covering a button.
+/// Only a caption or icon may stand between the hit and the selected control.
+pub(super) fn require_hit(
+    com: &Com,
+    expected: &IUIAutomationElement,
+    point: crate::Point,
+    token: &Token,
+) -> Result<()> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Accessibility::{UIA_ImageControlTypeId, UIA_TextControlTypeId};
+
+    if token.cancelled() {
+        return Err(Error::Uia("request was cancelled".into()));
+    }
+    // SAFETY: all interfaces are owned by this COM-initialized worker. The
+    // point is passed by value and no interface crosses a thread boundary.
+    unsafe {
+        let mut hit = com
+            .automation
+            .ElementFromPoint(POINT {
+                x: point.x,
+                y: point.y,
+            })
+            .map_err(|e| com_error("ElementFromPoint", &e))?;
+        for depth in 0..4 {
+            if token.cancelled() {
+                return Err(Error::Uia("request was cancelled".into()));
+            }
+            if com
+                .automation
+                .CompareElements(expected, &hit)
+                .map_err(|e| com_error("CompareElements", &e))?
+                .as_bool()
+            {
+                return Ok(());
+            }
+            let role = hit
+                .CurrentControlType()
+                .map_err(|e| com_error("CurrentControlType", &e))?;
+            if depth == 3 || (role != UIA_TextControlTypeId && role != UIA_ImageControlTypeId) {
+                break;
+            }
+            let parent = com
+                .automation
+                .ControlViewWalker()
+                .and_then(|walker| walker.GetParentElement(&hit));
+            hit = match parent {
+                Ok(parent) => parent,
+                // A null parent at the root may be returned with S_OK.
+                Err(e) if e.code().is_ok() => break,
+                Err(e) => return Err(com_error("GetParentElement", &e)),
+            };
+        }
+    }
+    Err(Error::InvalidArgument(
+        "another element is at the click point; inspect a fresh UI snapshot",
+    ))
+}
+
 /// Walks for `selector`; a RuntimeId selector stops at its element.
 pub(super) fn walk_for(
     com: &Com,

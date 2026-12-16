@@ -34,6 +34,10 @@ fn name_matches(node: &UiNode, name: &str, how: NameMatch) -> bool {
 fn matches(node: &UiNode, selector: &UiSelector) -> bool {
     selector.index.is_none_or(|i| node.index == i)
         && selector
+            .runtime_id
+            .as_deref()
+            .is_none_or(|id| !id.is_empty() && node.runtime_id == id)
+        && selector
             .name
             .as_deref()
             .is_none_or(|name| name_matches(node, name, selector.name_match))
@@ -45,10 +49,6 @@ fn matches(node: &UiNode, selector: &UiSelector) -> bool {
             .automation_id
             .as_deref()
             .is_none_or(|id| fold(&node.automation_id) == fold(id))
-        && selector
-            .runtime_id
-            .as_deref()
-            .is_none_or(|id| !id.is_empty() && node.runtime_id == id)
 }
 
 pub(crate) fn validate_selector(selector: &UiSelector) -> Result<()> {
@@ -236,6 +236,44 @@ mod tests {
             select(&nodes, &buttons),
             Err(Error::AmbiguousElement(3))
         ));
+    }
+
+    #[test]
+    fn pinned_fields_reject_reused_controls_even_with_an_empty_automation_id() {
+        let mut original = node(7, 2, "Button", "Save", "");
+        for has_id in [true, false] {
+            if !has_id {
+                original.runtime_id.clear();
+            }
+            let pin = UiSelector {
+                index: (!has_id).then_some(7),
+                name: Some(original.name.clone()),
+                name_match: NameMatch::Exact,
+                role: Some(original.role.clone()),
+                automation_id: Some(String::new()),
+                runtime_id: has_id.then(|| original.runtime_id.clone()),
+            };
+            assert_eq!(select(std::slice::from_ref(&original), &pin).unwrap(), 0);
+            for changed in [
+                UiNode {
+                    name: "Save As".into(),
+                    ..original.clone()
+                },
+                UiNode {
+                    role: "Edit".into(),
+                    ..original.clone()
+                },
+                UiNode {
+                    automation_id: "new".into(),
+                    ..original.clone()
+                },
+            ] {
+                assert!(matches!(
+                    select(&[changed], &pin),
+                    Err(Error::ElementNotFound)
+                ));
+            }
+        }
     }
 
     #[test]

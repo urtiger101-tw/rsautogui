@@ -153,8 +153,23 @@ impl CaptureProof {
                 "pixels or hover changed; cursor may be positioned; capture again before retrying",
             ));
         }
+        self.verify_destination(window, display, point, check)
+    }
+
+    // Repeat after the marker and between clicks. The first click can
+    // legitimately change pixels (selection, focus or pressed state).
+    pub(super) fn verify_destination(
+        &self,
+        window: Option<&dyn Target>,
+        display: Option<&Display>,
+        point: Point,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         check()?;
         self.fresh()?;
+        if let Some(display) = display {
+            display.validate()?;
+        }
         if let Some(window) = window {
             window.active()?;
             if window.visible_bounds()? != self.bounds {
@@ -166,10 +181,7 @@ impl CaptureProof {
             // and the hit test ui_click uses).
             require_points_shown(window, &[point], COVERED_INPUT)?;
         }
-        if let Some(display) = display {
-            display.validate()?;
-        }
-        Ok(())
+        check()
     }
 }
 
@@ -454,6 +466,22 @@ mod tests {
                 .is_err()
         );
         assert_eq!(moved.checks.get(), 0);
+
+        let occluded = FakeTarget::new(p.bounds, Some(2));
+        let backend = autogui::FakeBackend::new(120, 100);
+        let events = backend.shared_events();
+        let mut gui = AutoGui::with_fake(backend);
+        let result = gui.click_checked(point, 2, Duration::ZERO, MouseButton::Left, |_| {
+            p.verify_destination(Some(&occluded), None, point, &|| Ok(()))
+        });
+        assert!(matches!(
+            result,
+            Err(Error::PermissionDenied(COVERED_INPUT))
+        ));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["button Left down", "button Left up"]
+        );
     }
 
     #[test]

@@ -169,12 +169,16 @@ impl Engine {
         hwnd: isize,
         selector: UiSelector,
         limit: usize,
+        point: Option<crate::Point>,
         timeout: Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<UiNode> {
         self.run(timeout, check, move |com, token| {
             let walked = walk_for(com, hwnd, limit, &selector, token)?;
-            let (node, _, _) = walked.pick(&selector)?;
+            let (node, element, _) = walked.pick(&selector)?;
+            if let Some(point) = point {
+                walk::require_hit(com, element, point, token)?;
+            }
             Ok(node.clone())
         })
     }
