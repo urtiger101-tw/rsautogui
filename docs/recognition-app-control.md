@@ -84,7 +84,7 @@ drop(held); // 反序釋放修飾鍵
 {"name":"click_at","arguments":{"target":"w1-0","capture_id":"c1","x":120,"y":80}}
 ```
 
-target／capture_id 必須取自當次連線的真實回應；`x/y` 是回傳影像左上角起算的相對座標，右、下邊界不包含在內。若需捲動，改用 `scroll` 並加 `clicks:-3`（往下）；`horizontal:true` 時正數往右。每次嘗試都消耗憑證，60 秒後過期；新截圖會取代舊憑證。`session_status`、`cursor_position`、`wait_change` 保留憑證，`run` 依各步工具的規則處理，其他工具會讓舊憑證失效。`display_capture` 也回傳 `capture_id`，是不綁視窗的螢幕層級憑證，僅能搭配 `display`（不可用 `target`）呼叫；它驗證時效、顯示器、32×32 像素與游標，但不驗證前景或游標下的視窗，只應用於桌面、工作列等沒有單一目標視窗的情況。視窗憑證與螢幕憑證不可互用。
+target／capture_id 必須取自當次連線的真實回應；`x/y` 是回傳影像左上角起算的相對座標，右、下邊界不包含在內。若需捲動，改用 `scroll` 並加 `clicks:-3`（往下）；`horizontal:true` 時正數往右。每次嘗試都消耗憑證，60 秒後過期；新截圖會取代舊憑證。`session_status`、`cursor_position`、未指定 `capture_id` 的 `wait_change` 保留憑證，`run` 依各步工具的規則處理，其他工具會讓舊憑證失效。`display_capture` 也回傳 `capture_id`，是不綁視窗的螢幕層級憑證，僅能搭配 `display`（不可用 `target`）呼叫；它驗證時效、顯示器、32×32 像素與游標，但不驗證前景或游標下的視窗，只應用於桌面、工作列等沒有單一目標視窗的情況。視窗憑證與螢幕憑證不可互用。
 
 ### 其他指標與等待工具
 
@@ -101,7 +101,31 @@ CLI 對應：`autogui-control list [標題] [--process 名稱] [--foreground]`�
 
 送出事件前檢查原 target 身分、前景、視窗／顯示器幾何、游標、取消訊號及座標周圍最多 32×32 像素，移鼠後再檢查。hover／動畫導致像素變動時會拒絕；游標可能已移到目的地，重新擷取後再判斷。此局部比對無法偵測範圍外的語意變化，也無法消除最後檢查至系統輸入間的狀態變動；每次操作後仍須截圖確認。
 
-`type_text` 每段最多 32 個 Unicode scalar，段前檢查取消及前景，段後依設定暫停。底層逐字 fail-safe 保留；失焦或取消時可能已有部分文字送出。剪貼簿貼上與 UI Automation 尚未提供。
+`type_text` 每段最多 32 個 Unicode scalar，段前檢查取消及前景，段後依設定暫停。底層逐字 fail-safe 保留；失焦或取消時可能已有部分文字送出。每段預設暫停 25 ms。確認接收端能跟上才調整 `chunk_pause_ms`（5–25）。若要整欄替換且控制項支援 ValuePattern，優先用 `ui_set_value`，核對 `value_matches` 和應用程式結果。需要逐鍵事件時保留 `type_text`。只有確定允許改動剪貼簿時才選 `paste_text`，非文字內容無法自動復原。
+
+### 縮小搜尋與重用基準畫面
+
+MCP `locate`、`click_image` 的 `region` 使用桌面實體像素 `{left,top,width,height}`，次螢幕的左上角可以是負值。範圍必須完全位於指定顯示器上的可見目標內，並容納縮放後的模板。只在該範圍內檢查重複結果。若無法排除區外同名按鈕，先搜尋完整視窗。視窗移動後須重新確認範圍。
+
+`run` 只包含 `cursor_position`、`session_status`、`displays_list` 時預設不等待，其餘批次預設每步間隔 100 ms。需要固定採樣間隔時明確傳入 `settle_ms`。預設 `image:"none"` 保留座標、標記資料和憑證，略過影像輸出。需要檢視像素時，讓截圖成為最後一步並傳 `image:"last"`。
+
+例如監看一個已知區域時，以下是 `run` 的引數。先用 `displays_list` 查得顯示器代號，替換兩處 `d1` 並依實際螢幕調整矩形。檢查 `completed` 和各步的 `ok` 後，再讀取第二步的 `result.changed`。
+
+```json
+{
+  "settle_ms": 0,
+  "steps": [
+    {"tool": "display_capture", "arguments": {
+      "display": "d1", "region": {"left": 100, "top": 100, "width": 400, "height": 300}
+    }},
+    {"tool": "wait_change", "arguments": {
+      "display": "d1", "capture_id": "$last", "timeout": 2
+    }}
+  ]
+}
+```
+
+`wait_change` 使用最近 60 秒內同一顯示器尚未使用的憑證，以原始解析度比較該區域。查驗時即消耗憑證，代號不符也可能失效。此時省略 `target`、`region`、`settle_ms`。輸入操作會使舊憑證失效，後續點擊前必須重新觀察。未指定憑證時仍會擷取新基準，選用的 `region` 改以影像左上角為原點，使用 `{x,y,width,height}`。
 
 ## 驗證
 

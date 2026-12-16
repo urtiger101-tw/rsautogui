@@ -36,7 +36,7 @@ pub(super) fn scale_axis(v: i32, image: i32, desktop: i32) -> i32 {
 }
 
 impl CaptureProof {
-    fn fresh(&self) -> Result<()> {
+    pub(super) fn fresh(&self) -> Result<()> {
         if self.taken.elapsed() >= Duration::from_secs(60) {
             return Err(Error::InvalidArgument("capture expired; capture again"));
         }

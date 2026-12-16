@@ -13,6 +13,7 @@ struct Search {
     target: String,
     display: Option<String>,
     template: String,
+    region: Option<super::capture::CaptureRect>,
     confidence: Option<f64>,
     exact: Option<bool>,
     timeout: Option<f64>,
@@ -27,6 +28,17 @@ pub(super) fn call(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     let a: Search = decode(args)?;
+    let region = a.region.map(autogui::Rect::from);
+    if let Some(r) = region
+        && (r.width <= 0
+            || r.height <= 0
+            || r.left.checked_add(r.width).is_none()
+            || r.top.checked_add(r.height).is_none())
+    {
+        return Err(Error::InvalidArgument(
+            "search region must have positive size and valid desktop coordinates",
+        ));
+    }
     let display = a
         .display
         .as_deref()
@@ -69,6 +81,13 @@ pub(super) fn call(
     if u64::from(needle.width) * u64::from(needle.height) > 4_194_304 {
         return Err(Error::InvalidArgument("template exceeds 4 megapixels"));
     }
+    if let Some(r) = region
+        && (needle.width > r.width as u32 || needle.height > r.height as u32)
+    {
+        return Err(Error::InvalidArgument(
+            "search region is smaller than the scaled template",
+        ));
+    }
     let window = session.target(&a.target)?;
     check()?;
     window.activate()?;
@@ -78,8 +97,11 @@ pub(super) fn call(
         gui,
         &window,
         &needle,
-        confidence,
-        Duration::from_secs_f64(timeout),
+        crate::cli::SearchOptions {
+            confidence,
+            timeout: Duration::from_secs_f64(timeout),
+            region,
+        },
         display.as_ref(),
         check,
     )?;
@@ -133,4 +155,42 @@ pub(super) fn call(
     Ok(text(
         json!({"rect":rect(found),"center":{"x":point.x,"y":point.y},"clicked":name=="click_image","display":a.display,"coordinates":"windows desktop physical pixels"}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::search_area;
+    use autogui::Rect;
+
+    #[test]
+    fn region_must_fit_on_every_poll() {
+        let visible = Rect::new(-100, 5, 160, 130);
+        let wanted = Rect::new(-100, 5, 30, 60);
+        assert_eq!(search_area(visible, None).unwrap(), visible);
+        assert_eq!(search_area(visible, Some(wanted)).unwrap(), wanted);
+        for moved in [Rect::new(-99, 5, 160, 130), Rect::new(-100, 5, 160, 59)] {
+            assert!(search_area(moved, Some(wanted)).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_region_fails_before_file_access() {
+        for tool in ["locate", "click_image"] {
+            for bad in [
+                json!({"left":0,"top":0,"width":0,"height":1}),
+                json!({"left":i32::MAX,"top":0,"width":1,"height":1}),
+            ] {
+                let r = call(
+                    &mut Session::default(),
+                    tool,
+                    json!({"target":"w","template":"bad","region":bad}),
+                    &|| Ok(()),
+                );
+                assert!(
+                    matches!(r,Err(Error::InvalidArgument(msg)) if msg.starts_with("search region"))
+                );
+            }
+        }
+    }
 }

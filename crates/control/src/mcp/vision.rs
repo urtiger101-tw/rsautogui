@@ -82,7 +82,7 @@ pub(super) fn call(
         ),
     };
     let capture_args = strip_nulls(capture_args);
-    let captured = super::capture::call(session, tool, capture_args, check)?;
+    let captured = super::capture::call(session, tool, capture_args, check, true)?;
     let meta = captured["structuredContent"].clone();
     let image_block = captured["content"]
         .as_array()
