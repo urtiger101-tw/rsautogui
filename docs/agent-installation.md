@@ -5,7 +5,7 @@
 從[發行頁](https://github.com/urtiger101-tw/rsautogui/releases/latest)取得同一版本的安裝檔與 `SHA256SUMS.txt`。在下載目錄執行以下 PowerShell，使用 ZIP 時把第一行改成 ZIP 檔名。請在解壓縮之前核對，包內的同名檔案用來驗證個別檔案。
 
 ```powershell
-$file = 'AutoGui-0.7.1-setup.exe'
+$file = 'AutoGui-0.7.2-setup.exe'
 $entry = @(Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { ($_ -split '\s+', 2)[1] -eq $file })
 if ($entry.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne ($entry[0] -split '\s+')[0]) {
     throw "SHA-256 mismatch or missing entry for $file"
@@ -58,9 +58,9 @@ Codex 的 MCP 安裝需要本機 Codex CLI；其餘宿主只寫設定檔。JSONC
 
 ```powershell
 # 只安裝程式
-.\AutoGui-0.7.1-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\AutoGui-0.7.2-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # 為 Claude Code 安裝 Skill 與 MCP，為 Codex 只安裝 Skill，並記錄安裝日誌
-.\AutoGui-0.7.1-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="skill\claude,mcp\claude,skill\codex" /LOG="$env:TEMP\autogui-setup.log"
+.\AutoGui-0.7.2-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="skill\claude,mcp\claude,skill\codex" /LOG="$env:TEMP\autogui-setup.log"
 ```
 
 升級：安裝前會先執行既有程式目錄內的 `uninstall.ps1`（靜默安裝也一樣），依清單移除未變更的檔案並還原 MCP 設定，再安裝新版。若解除安裝後仍有清單與保留檔案，互動安裝會詢問是否把舊程式目錄移到同層的 `AutoGui.preserved-<時間戳>` 再繼續。靜默安裝預設停止，確定要移走並保留舊目錄時可加 `/PRESERVELEFTOVERS=1`。若無法移動，請先關閉使用 AutoGui 的 Agent 和 MCP 主機。

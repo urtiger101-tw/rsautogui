@@ -5,6 +5,7 @@ use autogui::{
     AutoGui, Error, NameMatch, Point, Rect, Result, UiAction, UiAutomation, UiNode, UiSelector,
     Window,
 };
+use std::time::Duration;
 
 /// What `ui_click` / `ui click` was asked to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,23 +73,16 @@ pub(crate) fn method(node: &UiNode, action: ClickAction) -> Method {
     }
 }
 
-/// A selector that only matches `node` itself: its UIA RuntimeId, or when
-/// the provider reports none, the same walk index, role, name and
-/// automation id. An action cannot land on a look-alike sibling.
+/// A provider can recycle a RuntimeId for a control with a new purpose.
+/// Bind the observed fields too, using the walk index only without an ID.
 pub(crate) fn pin(node: &UiNode) -> UiSelector {
-    if !node.runtime_id.is_empty() {
-        return UiSelector {
-            runtime_id: Some(node.runtime_id.clone()),
-            ..Default::default()
-        };
-    }
     UiSelector {
-        index: Some(node.index),
+        index: node.runtime_id.is_empty().then_some(node.index),
         name: Some(node.name.clone()),
         name_match: NameMatch::Exact,
         role: Some(node.role.clone()),
-        automation_id: (!node.automation_id.is_empty()).then(|| node.automation_id.clone()),
-        runtime_id: None,
+        automation_id: Some(node.automation_id.clone()),
+        runtime_id: (!node.runtime_id.is_empty()).then(|| node.runtime_id.clone()),
     }
 }
 
@@ -215,14 +209,37 @@ pub(crate) fn real_click(
     check()?;
     window.activate()?;
     active(window)?;
-    let fresh = ui.resolve_within(window, &pin(node), UI_TIMEOUT, check)?;
+    let selector = pin(node);
     // Clip to the primary screen exactly as capture/click_at do.
     let bounds = crate::cli::screen_region(gui, window, None)?;
-    let point = click_point(&fresh, bounds)?;
-    check()?;
-    active(window)?;
-    require_uncovered(root_window_at(point), window.hwnd())?;
-    gui.click_xy(point.x, point.y)?;
+    // If already aimed, the hit-tested lookup below is the only walk
+    // needed after activation. Otherwise resolve before moving as well.
+    let cursor = gui.position()?;
+    let rect = if click_point(node, bounds).ok() == Some(cursor) {
+        node.rect
+    } else {
+        let updated = ui.resolve_within(window, &selector, UI_TIMEOUT, check)?;
+        let point = click_point(&updated, crate::cli::screen_region(gui, window, None)?)?;
+        check()?;
+        active(window)?;
+        require_uncovered(root_window_at(point), window.hwnd())?;
+        gui.move_to_xy(point.x, point.y)?;
+        updated.rect
+    };
+    let point = autogui::center(rect);
+    let fresh = ui.resolve_at_point_within(window, &selector, Some(point), UI_TIMEOUT, check)?;
+    if fresh.rect != rect
+        || click_point(&fresh, crate::cli::screen_region(gui, window, None)?)? != point
+    {
+        return Err(Error::InvalidArgument(
+            "element moved; inspect a fresh UI snapshot",
+        ));
+    }
+    gui.click_checked(point, 1, Duration::ZERO, autogui::MouseButton::Left, |_| {
+        check()?;
+        active(window)?;
+        require_uncovered(root_window_at(point), window.hwnd())
+    })?;
     Ok((fresh, point))
 }
 
@@ -285,7 +302,7 @@ mod tests {
         let pinned = pin(&n);
         assert_eq!(pinned.index, Some(7));
         assert_eq!(pinned.name_match, NameMatch::Exact);
-        assert_eq!(pinned.automation_id, None);
+        assert_eq!(pinned.automation_id.as_deref(), Some(""));
         n.automation_id = "SaveBtn".into();
         assert_eq!(pin(&n).automation_id.as_deref(), Some("SaveBtn"));
     }
@@ -325,15 +342,17 @@ mod tests {
         n.runtime_id = vec![42, 9, 3];
         let pinned = pin(&n);
         assert_eq!(pinned.runtime_id.as_deref(), Some(&[42, 9, 3][..]));
-        assert_eq!((pinned.index, pinned.name.as_deref()), (None, None));
+        assert_eq!((pinned.index, pinned.name.as_deref()), (None, Some("Save")));
         // A sibling that looks identical but has another RuntimeId differs.
         let mut twin = n.clone();
         twin.runtime_id = vec![42, 9, 4];
         assert_ne!(pin(&twin), pinned);
-        // The same element keeps its pin after its label changes.
+        // Reordering is fine, repurposing the control is not.
         let mut renamed = n.clone();
-        renamed.name = "Save As".into();
+        renamed.index += 1;
         assert_eq!(pin(&renamed), pinned);
+        renamed.name = "Save As".into();
+        assert_ne!(pin(&renamed), pinned);
     }
 
     #[test]

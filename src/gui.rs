@@ -63,9 +63,14 @@ impl AutoGui {
     /// Shared safety check for every guarded path: the emergency stop chord
     /// (Ctrl+Alt+F12) first, then the corner fail-safe.
     pub(crate) fn safety_check(&self) -> Result<()> {
+        self.checked_position().map(|_| ())
+    }
+
+    pub(crate) fn checked_position(&self) -> Result<crate::Point> {
         check_stop_key(self.settings.stop_key)?;
         let pos = self.backend.mouse_pos()?;
-        failsafe::check(&self.settings, pos)
+        failsafe::check(&self.settings, pos)?;
+        Ok(pos)
     }
 
     /// Checks the emergency stop chord (Ctrl+Alt+F12) first, then the corner fail-safe.

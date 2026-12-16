@@ -27,13 +27,17 @@ pub(crate) fn invalid_arguments(detail: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// Typed marker for input that failed after part of it was already sent
-/// (`type_text`): the source error plus how much text arrived.
+/// Typed marker for input that failed after part of it was already sent.
 #[derive(Debug)]
 struct PartialInput {
     source: Error,
-    sent: usize,
-    total: usize,
+    progress: Progress,
+}
+
+#[derive(Debug)]
+enum Progress {
+    Text(usize, usize),
+    Clicks(u32, u32),
 }
 
 impl std::fmt::Display for PartialInput {
@@ -53,8 +57,17 @@ pub(crate) fn partial_input(source: Error, sent: usize, total: usize) -> Error {
     }
     Error::Io(std::io::Error::other(PartialInput {
         source,
-        sent,
-        total,
+        progress: Progress::Text(sent, total),
+    }))
+}
+
+pub(super) fn partial_click(source: Error, completed: u32, total: u32) -> Error {
+    if completed == 0 || matches!(source, Error::Stopped) {
+        return source;
+    }
+    Error::Io(std::io::Error::other(PartialInput {
+        source,
+        progress: Progress::Clicks(completed, total),
     }))
 }
 
@@ -96,9 +109,20 @@ pub fn report(error: &Error) -> ToolError {
         }
         Error::Io(e) if let Some(p) = partial_of(e) => {
             let inner = report(&p.source);
+            let (sent, total) = match p.progress {
+                Progress::Text(sent, total) => (sent, total),
+                Progress::Clicks(done, total) => {
+                    return ToolError::new(
+                        inner.code,
+                        format!("{} (at least {done} of {total} clicks sent)", inner.message),
+                    )
+                    .with_hint("do not repeat the sequence; capture again and inspect the result")
+                    .with_retryable(false);
+                }
+            };
             return ToolError::new(inner.code, format!(
-                "{} (after {} of {} characters were already sent; the failing chunk may be partly typed)",
-                inner.message, p.sent, p.total
+                "{} (after {sent} of {total} characters were already sent; the failing chunk may be partly typed)",
+                inner.message
             ))
             .with_hint(if inner.hint.is_empty() {
                 PARTIAL_HINT.to_string()
@@ -354,6 +378,26 @@ mod tests {
             assert_eq!(r["content"][0]["text"], describe(&error));
             assert_eq!(s["hint"].is_string(), !report(&error).hint.is_empty());
         }
+    }
+
+    #[test]
+    fn interrupted_clicks_preserve_the_code_and_prevent_blind_replay() {
+        let error = report(&partial_click(
+            Error::PermissionDenied("lost foreground"),
+            1,
+            2,
+        ));
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("1 of 2 clicks"));
+        assert!(!error.retryable);
+        assert!(matches!(
+            partial_click(Error::Stopped, 1, 3),
+            Error::Stopped
+        ));
+        assert_eq!(
+            report(&partial_click(cancelled(), 1, 2)).code,
+            ErrorCode::Cancelled
+        );
     }
 
     #[test]

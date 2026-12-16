@@ -342,9 +342,8 @@ pub(super) fn call(
     if let (Some(window), PointerAction::Path(points, _, _)) = (window.as_ref(), &a.action) {
         crate::cover::require_points_shown(window, points, super::input::COVERED_INPUT)?;
     }
-    // Commit point: every proof and cursor check passed and the first
-    // button or wheel event follows immediately. The marker window is
-    // click-through and excluded from capture, so it cannot affect them.
+    // Markers are click-through. A click still checks its destination
+    // again after this work and after each inter-click delay.
     if show {
         let (mark, ttl) = marker_for(&a.action, point);
         crate::overlay::mark(mark, ttl);
@@ -361,7 +360,13 @@ pub(super) fn call(
             detail["horizontal"] = json!(horizontal);
         }
         PointerAction::Click(button, clicks) => {
-            gui.click_ex(None, None, clicks, Duration::from_millis(50), button)?;
+            let target = window.as_ref().map(|w| w as &dyn crate::cover::Target);
+            let mut completed = 0;
+            gui.click_checked(point, clicks, Duration::from_millis(50), button, |sent| {
+                completed = sent;
+                proof.verify_destination(target, display.as_ref(), point, check)
+            })
+            .map_err(|error| super::errors::partial_click(error, completed, clicks))?;
             detail["clicked"] = json!(true);
             detail["button"] = json!(format!("{button:?}").to_lowercase());
             detail["clicks"] = json!(clicks);

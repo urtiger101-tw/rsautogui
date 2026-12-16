@@ -571,7 +571,13 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
                         return Err(Error::InvalidArgument(errors::CURSOR_MOVED));
                     }
                     cover::require_points_shown(&window, &[point], cover::COVERED_IMAGE)?;
-                    gui.click()?;
+                    gui.click_checked(
+                        point,
+                        1,
+                        Duration::ZERO,
+                        autogui::MouseButton::Left,
+                        |_| active(&window),
+                    )?;
                 } else {
                     cover::require_points_shown(&window, &[point], cover::COVERED_IMAGE)?;
                     gui.click_xy(point.x, point.y)?;

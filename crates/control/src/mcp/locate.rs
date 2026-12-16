@@ -120,7 +120,10 @@ pub(super) fn call(
             // Click time: nothing in front may show at or receive the point.
             require_points_shown(&window, &[point], COVERED_IMAGE)?;
             mark();
-            gui.click()?;
+            gui.click_checked(point, 1, Duration::ZERO, autogui::MouseButton::Left, |_| {
+                check()?;
+                active(&window)
+            })?;
         } else {
             require_points_shown(&window, &[point], COVERED_IMAGE)?;
             mark();

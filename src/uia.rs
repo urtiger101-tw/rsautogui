@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::types::Rect;
+use crate::types::{Point, Rect};
 use crate::window::Window;
 
 pub(crate) mod selector;
@@ -237,12 +237,27 @@ impl UiAutomation {
         timeout: Duration,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<UiNode> {
+        self.resolve_at_point_within(window, selector, None, timeout, check)
+    }
+
+    /// Resolve a selector and optionally require a physical desktop point
+    /// to hit that control or its text/image decoration. The hit test runs
+    /// on the UIA worker under the same deadline as the lookup.
+    pub fn resolve_at_point_within(
+        &mut self,
+        window: &Window,
+        selector: &UiSelector,
+        point: Option<Point>,
+        timeout: Duration,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<UiNode> {
         validate_selector(selector)?;
         window.title()?;
         self.engine.resolve(
             window.hwnd(),
             selector.clone(),
             resolve_limit(selector),
+            point,
             timeout,
             check,
         )

@@ -32,6 +32,7 @@ use windows_sys::Win32::{
 
 static SCROLL_EVENTS: AtomicUsize = AtomicUsize::new(0);
 static EDIT_CHAR_EVENTS: AtomicUsize = AtomicUsize::new(0);
+static DOUBLE_CLICKS: AtomicUsize = AtomicUsize::new(0);
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -258,11 +259,19 @@ impl Fixture {
                 })
                 .unwrap();
             let mut message = MSG::default();
+            let mut drift = false;
             // SAFETY: `message` is a valid MSG on the stack, a null window handle retrieves messages for this thread, and the loop
             // runs on the thread that created the windows.
             while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+                if message.hwnd == hwnd && message.message == WM_APP {
+                    drift = true;
+                    continue;
+                }
                 if message.message == WM_CHAR && message.hwnd == edit {
                     EDIT_CHAR_EVENTS.fetch_add(1, Ordering::SeqCst);
+                }
+                if message.message == WM_LBUTTONDBLCLK && message.hwnd == button {
+                    DOUBLE_CLICKS.fetch_add(1, Ordering::SeqCst);
                 }
                 // SAFETY: `accelerator` is the live table created above, `hwnd` the live window, and `message` a valid MSG; all are used
                 // on the creating thread.
@@ -273,6 +282,12 @@ impl Fixture {
                 unsafe {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
+                }
+                if drift && message.hwnd == button && message.message == WM_LBUTTONUP {
+                    drift = false;
+                    let center = autogui::center(native_rect(button as isize));
+                    // SAFETY: move one pixel inside our button after the first release.
+                    unsafe { SetCursorPos(center.x + 1, center.y) };
                 }
             }
             // SAFETY: `accelerator` is the table created above, destroyed once after the loop ends; `class_name` is the same
@@ -352,6 +367,7 @@ fn native_text(hwnd: isize) -> String {
     let read = unsafe { GetWindowTextW(hwnd as HWND, buffer.as_mut_ptr(), buffer.len() as i32) };
     String::from_utf16_lossy(&buffer[..read as usize])
 }
+#[track_caller]
 fn wait_until(mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
@@ -367,6 +383,134 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[cfg(feature = "agent")]
+fn capture_bounds(metadata: &serde_json::Value) -> Rect {
+    let n = |key: &str| i32::try_from(metadata["region"][key].as_i64().unwrap()).unwrap();
+    Rect::new(n("left"), n("top"), n("width"), n("height"))
+}
+
+#[cfg(all(feature = "agent", feature = "uia"))]
+#[test]
+#[ignore = "requires AUTOGUI_LIVE=1 and AUTOGUI_MCP_EXE, clicks only a private fixture"]
+fn guards_native_click_targets() {
+    use serde_json::json;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    assert_eq!(std::env::var("AUTOGUI_LIVE").as_deref(), Ok("1"));
+    let executable = std::env::var("AUTOGUI_MCP_EXE").unwrap();
+    let mut gui = AutoGui::new().unwrap();
+    let title = format!("AutoGui click guard {}", std::process::id());
+    let fixture = Fixture::open(&title, gui.position().unwrap());
+    let window = gui.get_windows_with_title(&title).unwrap().remove(0);
+    assert_eq!(window.hwnd(), fixture.handles.window);
+    window.activate().unwrap();
+    let button = fixture.handles.button;
+    let point = autogui::center(native_rect(button));
+    gui.move_to_xy(point.x, point.y).unwrap();
+    let mut client = mcp_client::Client::start(&executable);
+    let list = client.tool("windows_list", json!({"title":title}));
+    assert_eq!(list["windows"].as_array().unwrap().len(), 1);
+    let target = &list["windows"][0]["target"];
+    let snapshot = client.tool("ui_snapshot", json!({"target":target}));
+    let label = native_text(button);
+    let button_ref = |snapshot: &serde_json::Value, label: &str| {
+        snapshot["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == label)
+            .unwrap()["element"]
+            .clone()
+    };
+    let element = button_ref(&snapshot, &label);
+    let click = json!({"target":target,"element":element,"action":"click"});
+    // Warm up once before timing repeated lookups of a stationary button.
+    let mut times = Vec::new();
+    for i in 0..11 {
+        let start = Instant::now();
+        client.tool("ui_click", click.clone());
+        if i > 0 {
+            times.push(start.elapsed().as_micros());
+        }
+        wait_until(|| fixture.clicks.load(Ordering::SeqCst) == i + 1);
+    }
+    eprintln!("ui_click us: {times:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    let shot = client.tool("capture", json!({"target":target}));
+    let bounds = capture_bounds(&shot);
+    let args = json!({"target":target,"capture_id":shot["capture_id"],
+        "x":point.x-bounds.left,"y":point.y-bounds.top,"clicks":2});
+    assert_ne!(
+        // SAFETY: the fixture owns this live HWND. WM_APP carries no pointers.
+        unsafe { PostMessageW(window.hwnd() as HWND, WM_APP, 0, 0) },
+        0
+    );
+    let before = fixture.clicks.load(Ordering::SeqCst);
+    let drift = client.raw_tool("click_at", args.clone());
+    wait_until(|| fixture.clicks.load(Ordering::SeqCst) > before);
+    let received = fixture.clicks.load(Ordering::SeqCst) - before;
+    assert_eq!(gui.position().unwrap(), Point::new(point.x + 1, point.y));
+    // SAFETY: a read-only query of the left button state.
+    assert!(unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0);
+    assert_eq!(client.raw_tool("click_at", args)["isError"], true);
+
+    // SAFETY: the fixture's button is live and the label outlives the call.
+    unsafe { SetWindowTextW(button as HWND, wide("Different action").as_ptr()) };
+    let stale = client.raw_tool("ui_click", click);
+    eprintln!(
+        "drift {:?}, received {received}, stale {:?}",
+        drift["structuredContent"], stale["structuredContent"]
+    );
+    assert_eq!(received, 1);
+    assert_eq!(drift["isError"], true);
+    assert_eq!(drift["structuredContent"]["code"], "invalid_argument");
+    assert_eq!(drift["structuredContent"]["retryable"], false);
+    assert!(
+        drift["structuredContent"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 of 2 clicks")
+    );
+    assert_eq!(stale["isError"], true);
+    assert_eq!(stale["structuredContent"]["code"], "element_not_found");
+    assert_eq!(fixture.clicks.load(Ordering::SeqCst), before + 1);
+
+    let snapshot = client.tool("ui_snapshot", json!({"target":target}));
+    let fresh = button_ref(&snapshot, "Different action");
+    let click = json!({"target":target,"element":fresh,"action":"click"});
+    let edit = fixture.handles.edit as HWND;
+    // SAFETY: the live EDIT child belongs to this test. Put it over the
+    // button within the same top-level window to exercise UIA hit testing.
+    unsafe { SetWindowPos(edit, HWND_TOP, 40, 60, 190, 60, SWP_NOACTIVATE) };
+    let covered = client.raw_tool("ui_click", click.clone());
+    assert_eq!(covered["isError"], true, "{covered}");
+    assert!(
+        covered["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("another element"),
+        "{covered}"
+    );
+    assert_eq!(fixture.clicks.load(Ordering::SeqCst), before + 1);
+    // SAFETY: restore our live EDIT child to its original rectangle.
+    unsafe { SetWindowPos(edit, HWND_TOP, 40, 155, 350, 40, SWP_NOACTIVATE) };
+    client.tool("ui_click", click);
+    wait_until(|| fixture.clicks.load(Ordering::SeqCst) == before + 2);
+
+    // Wait outside the previous click's double-click interval. Assert that
+    // Windows itself recognizes a good pair, not just that two sends succeeded.
+    // SAFETY: GetDoubleClickTime takes no arguments.
+    let gap = unsafe { GetDoubleClickTime() };
+    std::thread::sleep(Duration::from_millis(u64::from(gap) + 100));
+    let pairs = DOUBLE_CLICKS.load(Ordering::SeqCst);
+    let shot = client.tool("capture", json!({"target":target}));
+    client.tool(
+        "click_at",
+        json!({"target":target,"capture_id":shot["capture_id"],
+        "x":point.x-bounds.left,"y":point.y-bounds.top,"clicks":2}),
+    );
+    wait_until(|| DOUBLE_CLICKS.load(Ordering::SeqCst) == pairs + 1);
 }
 
 #[test]
@@ -419,6 +563,8 @@ fn recognizes_and_controls_own_native_app() {
         .activate()
         .expect("Windows must allow fixture activation before input");
     assert!(!window.is_minimized().unwrap() && window.is_active().unwrap());
+    let edit = autogui::center(native_rect(fixture.handles.edit));
+    gui.move_to_xy(edit.x, edit.y).unwrap();
     std::thread::sleep(Duration::from_millis(200));
 
     let button_rect = native_rect(fixture.handles.button);
@@ -458,7 +604,6 @@ fn recognizes_and_controls_own_native_app() {
     gui.click_image(&template_path, &options).unwrap();
     wait_until(|| fixture.clicks.load(Ordering::SeqCst) == 1);
 
-    let edit = autogui::center(native_rect(fixture.handles.edit));
     assert!(window.is_active().unwrap());
     gui.click_xy(edit.x, edit.y).unwrap();
     gui.write("Rust 畫面辨識測試 123", Duration::from_millis(5))
@@ -584,11 +729,19 @@ fn recognizes_and_controls_own_native_app() {
             .decode(captured["content"][1]["data"].as_str().unwrap())
             .unwrap();
         let image = image::load_from_memory(&data).unwrap();
-        assert_eq!((image.width(), image.height()), (640, 480));
         let metadata: serde_json::Value =
             serde_json::from_str(captured["content"][0]["text"].as_str().unwrap()).unwrap();
         let id = metadata["capture_id"].as_str().unwrap();
-        let bounds = window.box_rect().unwrap();
+        // Captures omit invisible DWM resize borders. All image coordinates
+        // below are relative to the reported physical region.
+        let bounds = capture_bounds(&metadata);
+        let outer = window.box_rect().unwrap();
+        assert_eq!(outer, Rect::new(200, 150, 640, 480));
+        assert_eq!(outer.intersect(&bounds), Some(bounds));
+        assert_eq!(
+            (image.width(), image.height()),
+            (bounds.width as u32, bounds.height as u32)
+        );
         let button = autogui::center(native_rect(fixture.handles.button));
         // Position first so the observed baseline includes the button hover state.
         gui.move_to_xy(button.x, button.y).unwrap();
@@ -596,7 +749,7 @@ fn recognizes_and_controls_own_native_app() {
         std::thread::sleep(Duration::from_millis(250));
         let rejected = client.raw_tool(
             "click_at",
-            json!({"target":target,"capture_id":id,"x":640,"y":0}),
+            json!({"target":target,"capture_id":id,"x":bounds.width,"y":0}),
         );
         assert_eq!(rejected["isError"], true);
         let rejected = client.raw_tool("click_at", json!({"target":target,"capture_id":id,"x":button.x-bounds.left,"y":button.y-bounds.top}));
@@ -741,6 +894,12 @@ fn recognizes_and_controls_own_native_app() {
                 .contains("cancelled"),
             "{cancelled}"
         );
+        // The template is the unfocused, unhovered button. Restore the same
+        // visual state as the CLI check before matching it again.
+        let edit = autogui::center(native_rect(fixture.handles.edit));
+        assert!(window.is_active().unwrap());
+        gui.click_xy(edit.x, edit.y).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
         client.tool(
             "locate",
             json!({"target":target,"template":template_path,"confidence":0.95,"timeout":2}),

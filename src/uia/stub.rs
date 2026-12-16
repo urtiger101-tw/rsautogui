@@ -24,6 +24,7 @@ impl Engine {
         _: isize,
         _: UiSelector,
         _: usize,
+        _: Option<Point>,
         _: Duration,
         _: &dyn Fn() -> Result<()>,
     ) -> Result<UiNode> {

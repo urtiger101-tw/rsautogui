@@ -28,7 +28,7 @@ UI Automation（UIA）讀取 App 自己公開的無障礙樹：每個按鈕、�
 
 每個元素工具接受下列其中一種方式：
 
-- `element`：最新 `ui_snapshot` 給的 `e<generation>-<index>`。最可靠；它同時綁定 index、角色、名稱與 AutomationId，元素變了就回 `element_not_found`。
+- `element` 來自最新的 `ui_snapshot` 或標記截圖，格式為 `e<generation>-<index>`。有 RuntimeId 時，控制項換了排序仍可辨認。沒有 RuntimeId 時，改比對走訪索引。兩種情況都會核對角色、完整名稱與 AutomationId（包含空字串，沿用不分大小寫的比對規則）。例如「播放」變成「暫停」後，舊參照會回 `element_not_found`，請重新取得快照再決定下一步。
 - `name`（不分大小寫，`name_match` = `contains` 預設或 `exact`）、`role`（如 `Button`、`Edit`、`MenuItem`，不分大小寫，`menu item` 等同 `MenuItem`）、`automation_id`（不分大小寫完全相同）。全部條件都要符合。
 
 找不到回 `element_not_found`；符合多個回 `ambiguous_element`（`contains` 時若剛好一個名稱完全相同，會選它）。`element` 不能和其他選擇欄位同時使用。
@@ -38,6 +38,14 @@ UI Automation（UIA）讀取 App 自己公開的無障礙樹：每個按鈕、�
 ## `ui_click` 的 `auto`
 
 依序使用 Invoke、Toggle、SelectionItem、ExpandCollapse（展開）pattern；這些都不移動滑鼠、不需要前景。元素沒有任何 pattern 時，才會啟用視窗、重新解析元素，確認元素可見、啟用、中心點在視窗內並且視窗仍在前景後，於中心點送出真實左鍵點擊。`click` 強制真實點擊；指定 pattern 但元素不支援時回 `invalid_argument`。
+
+### 點擊前的確認與中斷處理
+
+實體點擊會在游標就位後，重新核對元素範圍與中心點命中的 UIA 控制項。按鈕內的文字或圖示可以往上查找最多三層。若命中另一個控制項、元素移動或游標偏移，操作會中止。複合元件的中心如果是獨立子控制項，請從新快照選取該子項，或使用原元件支援的 pattern。
+
+`click_at` 在第一下前比對截圖像素。連點期間畫面可能因選取而改變，因此每一下只重新檢查憑證時效、游標位置、取消狀態與適用的顯示器、視窗前景、範圍及遮擋。若中途停止，先前的點擊可能已生效。重新擷取並確認結果，避免重送整組連點。最後一次檢查與 Windows 收到輸入之間仍有時間差。
+
+這些檢查參考 OpenSky 的 [Windows 控制項命中測試](https://github.com/saadkamal/opensky/blob/8e02d71570c2984d508da64df018b8362bdc672f/app/controls/windows.js)與[游標定位檢查](https://github.com/saadkamal/opensky/blob/8e02d71570c2984d508da64df018b8362bdc672f/app/input-guard.js)。rsautogui 以 Rust 實作，游標偏移時直接停止，不會自動移回原位。
 
 ## Set-of-Mark（`capture {marks:true}`）
 
