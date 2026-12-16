@@ -13,6 +13,7 @@ use std::time::Duration;
 struct TypeText {
     target: String,
     text: String,
+    chunk_pause_ms: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +65,11 @@ pub(super) fn call(
 
 fn type_text(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
     let a: TypeText = decode(args)?;
+    if a.chunk_pause_ms
+        .is_some_and(|pause| !(5..=25).contains(&pause))
+    {
+        return Err(Error::InvalidArgument("chunk_pause_ms must be 5..25"));
+    }
     let count = a.text.chars().count();
     if count > 4096 {
         return Err(Error::InvalidArgument(
@@ -76,7 +82,13 @@ fn type_text(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>)
     type_counted(&a.text, count, |chunk| {
         check()?;
         active(&window)?;
-        session.gui()?.write(chunk, Duration::ZERO)
+        let gui = session.gui()?;
+        let Some(pause) = a.chunk_pause_ms else {
+            return gui.write(chunk, Duration::ZERO);
+        };
+        crate::cli::with_pause(gui, Duration::from_millis(pause), |gui| {
+            gui.write(chunk, Duration::ZERO)
+        })
     })?;
     Ok(text(
         json!({"characters_sent":count,"note":"input sent; capture/inspect the app to confirm its result"}),
@@ -125,6 +137,44 @@ fn hotkey(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) ->
 mod tests {
     use super::*;
     use crate::mcp::errors::report;
+
+    #[test]
+    fn rejects_unsafe_pacing_before_activation() {
+        for pause in [0, 4, 26] {
+            let args = json!({"target":"missing","text":"hi","chunk_pause_ms":pause});
+            assert!(
+                matches!(type_text(&mut Session::default(),args,&||Ok(())),Err(Error::InvalidArgument(m)) if m.contains("chunk_pause_ms"))
+            );
+        }
+    }
+
+    #[test]
+    fn full_length_input_preserves_unicode_and_chunk_checks() {
+        let text = "中🙂a".chars().cycle().take(4096).collect::<String>();
+        let mut received = String::new();
+        let mut calls = 0;
+        type_counted(&text, 4096, |chunk| {
+            assert_eq!(chunk.chars().count(), 32);
+            received.push_str(chunk);
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 128);
+        assert_eq!(received, text);
+    }
+
+    #[test]
+    fn scoped_pause_restores_on_failure() {
+        let mut gui = AutoGui::with_fake(FakeBackend::new(1, 1));
+        let original = gui.settings_mut().pause;
+        let err = crate::cli::with_pause(&mut gui, Duration::from_millis(5), |gui| {
+            assert_eq!(gui.settings_mut().pause, Duration::from_millis(5));
+            Err::<(), _>(Error::Stopped)
+        });
+        assert!(matches!(err, Err(Error::Stopped)));
+        assert_eq!(gui.settings_mut().pause, original);
+    }
 
     #[test]
     fn failure_after_chunks_reports_the_characters_already_sent() {

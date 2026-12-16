@@ -42,7 +42,15 @@ fn parse(args: Value) -> Result<Batch> {
     if a.steps.is_empty() || a.steps.len() > MAX_STEPS {
         return Err(Error::InvalidArgument("steps must contain 1..8 entries"));
     }
-    let settle = a.settle_ms.unwrap_or(100);
+    // No UI transition between simple probes. Preserve the traditional
+    // spacing for anything else, including repeated screenshots.
+    let probes = a.steps.iter().all(|step| {
+        matches!(
+            step.tool.as_str(),
+            "cursor_position" | "session_status" | "displays_list"
+        )
+    });
+    let settle = a.settle_ms.unwrap_or(if probes { 0 } else { 100 });
     if settle > 2000 {
         return Err(Error::InvalidArgument("settle_ms must be 0..2000"));
     }
@@ -141,7 +149,7 @@ fn execute(
     steps: &[(String, Value)],
     settle: Duration,
     image_last: bool,
-    exec: &mut dyn FnMut(&str, Value) -> Result<Value>,
+    exec: &mut dyn FnMut(&str, Value, bool) -> Result<Value>,
     check: &dyn Fn() -> Result<()>,
 ) -> Value {
     let mut results: Vec<Value> = Vec::new();
@@ -164,21 +172,22 @@ fn execute(
                 ))?;
                 arguments["capture_id"] = Value::String(id);
             }
-            exec(tool, arguments)
+            exec(tool, arguments, image_last && index + 1 == steps.len())
         });
         match outcome {
-            Ok(result) => {
+            Ok(mut result) => {
                 if let Some(id) = capture_id(&result) {
                     last_capture = Some(id);
                 }
                 let mut entry = json!({"tool": tool, "ok": true, "result": plain(&result)});
                 if image_last
                     && index + 1 == steps.len()
-                    && let Some(image) = result["content"]
-                        .as_array()
-                        .and_then(|b| b.iter().find(|b| is_image(b)))
+                    && let Some(image) = result
+                        .get_mut("content")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|b| b.iter_mut().find(|b| is_image(b)))
                 {
-                    entry["_image"] = image.clone();
+                    entry["_image"] = image.take();
                 }
                 results.push(entry);
                 completed += 1;
@@ -213,7 +222,9 @@ pub(super) fn call(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     let batch = parse(args)?;
-    let mut exec = |tool: &str, arguments: Value| session.call(tool, arguments, check);
+    let mut exec = |tool: &str, arguments: Value, include_image| {
+        session.call_with_output(tool, arguments, check, include_image)
+    };
     let mut summary = execute(
         &batch.steps,
         batch.settle,
@@ -261,7 +272,64 @@ mod tests {
         exec: &mut dyn FnMut(&str, Value) -> Result<Value>,
         check: &dyn Fn() -> Result<()>,
     ) -> Value {
-        execute(&batch.steps, Duration::ZERO, batch.image_last, exec, check)
+        execute(
+            &batch.steps,
+            Duration::ZERO,
+            batch.image_last,
+            &mut |tool, args, _| exec(tool, args),
+            check,
+        )
+    }
+
+    #[test]
+    fn only_probe_batches_default_to_zero() {
+        assert!(
+            parse(steps(&[
+                "session_status",
+                "displays_list",
+                "cursor_position"
+            ]))
+            .unwrap()
+            .settle
+            .is_zero()
+        );
+        for name in [
+            "display_capture",
+            "ui_snapshot",
+            "wait_change",
+            "click_at",
+            "type_text",
+        ] {
+            assert_eq!(
+                parse(steps(&["cursor_position", name]))
+                    .unwrap()
+                    .settle
+                    .as_millis(),
+                100
+            );
+        }
+        let mut explicit = steps(&["cursor_position"; 8]);
+        explicit["settle_ms"] = json!(50);
+        assert_eq!(parse(explicit).unwrap().settle.as_millis(), 50);
+    }
+
+    #[test]
+    fn image_policy_is_decided_before_dispatch() {
+        let batch = parse(steps(&["capture", "display_capture"])).unwrap();
+        for last in [false, true] {
+            let mut calls = vec![];
+            execute(
+                &batch.steps,
+                Duration::ZERO,
+                last,
+                &mut |_, _, image| {
+                    calls.push(image);
+                    Ok(mcp(json!({}), image))
+                },
+                &|| Ok(()),
+            );
+            assert_eq!(calls, [false, last]);
+        }
     }
 
     #[test]

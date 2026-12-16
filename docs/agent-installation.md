@@ -5,7 +5,7 @@
 從[發行頁](https://github.com/urtiger101-tw/rsautogui/releases/latest)取得同一版本的安裝檔與 `SHA256SUMS.txt`。在下載目錄執行以下 PowerShell，使用 ZIP 時把第一行改成 ZIP 檔名。請在解壓縮之前核對，包內的同名檔案用來驗證個別檔案。
 
 ```powershell
-$file = 'AutoGui-0.7.2-setup.exe'
+$file = 'AutoGui-0.7.3-setup.exe'
 $entry = @(Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { ($_ -split '\s+', 2)[1] -eq $file })
 if ($entry.Count -ne 1 -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne ($entry[0] -split '\s+')[0]) {
     throw "SHA-256 mismatch or missing entry for $file"
@@ -58,9 +58,9 @@ Codex 的 MCP 安裝需要本機 Codex CLI；其餘宿主只寫設定檔。JSONC
 
 ```powershell
 # 只安裝程式
-.\AutoGui-0.7.2-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+.\AutoGui-0.7.3-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 # 為 Claude Code 安裝 Skill 與 MCP，為 Codex 只安裝 Skill，並記錄安裝日誌
-.\AutoGui-0.7.2-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="skill\claude,mcp\claude,skill\codex" /LOG="$env:TEMP\autogui-setup.log"
+.\AutoGui-0.7.3-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="skill\claude,mcp\claude,skill\codex" /LOG="$env:TEMP\autogui-setup.log"
 ```
 
 升級：安裝前會先執行既有程式目錄內的 `uninstall.ps1`（靜默安裝也一樣），依清單移除未變更的檔案並還原 MCP 設定，再安裝新版。若解除安裝後仍有清單與保留檔案，互動安裝會詢問是否把舊程式目錄移到同層的 `AutoGui.preserved-<時間戳>` 再繼續。靜默安裝預設停止，確定要移走並保留舊目錄時可加 `/PRESERVELEFTOVERS=1`。若無法移動，請先關閉使用 AutoGui 的 Agent 和 MCP 主機。
@@ -114,7 +114,7 @@ cargo build --release --workspace --all-features --locked
 
 每行最大 1 MiB，超過的那一行會被丟棄並回傳 `-32600`（`message exceeds 1 MiB`，id 為 null），連線保持；待處理佇列 16 筆，滿載時回傳 Server busy，保持連線；讀取端產生的錯誤（解析錯誤、重複 id、busy、過長；id 僅在字串或整數時回傳，否則為 null）與一般回覆走同一佇列，不會搶在較早請求的回覆之前，且不計入 16 筆請求上限；佇列總項數上限 1024，達上限時讀取端仍會處理 `notifications/cancelled` 與 EOF，只暫存（最多 16 筆）需要回覆的項目。搜尋 timeout 最大 30 秒，文字最大 4096 個 Unicode scalar；每段最多 32 個字元，段前檢查取消、EOF 及前景，底層逐字 fail-safe 保留。單次原生呼叫/辨識不能中途撤回，段內失焦可能已有部分文字送出。序列處理桌面輸入，避免多工具互相搶焦點。暫停以專屬子程序持有租約，MCP 消失時管線 EOF 觸發還原；強制終止 helper 後，可由 durable journal 與 `screensaver resume` 恢復。
 
-`click_at {target,capture_id,x,y}` 與 `scroll {target,capture_id,x,y,clicks,horizontal?}` 使用最近一次 `capture` 的回傳影像相對座標及一次性憑證（60 秒過期）。座標操作嘗試會消耗憑證。`session_status`、`cursor_position` 與 `wait_change` 保留憑證，`run` 依各步工具的規則處理。畫面變更後請重新擷取。輸入前後檢查目標、前景、視窗／顯示器幾何、游標及點周圍最多 32×32 像素。hover 變色時先重新擷取；局部範圍外與最後檢查後的畫面變化仍須由操作者確認。詳見[座標操作說明](recognition-app-control.md#mcp-截圖座標操作與長文字)。
+`click_at {target,capture_id,x,y}` 與 `scroll {target,capture_id,x,y,clicks,horizontal?}` 使用最近一次 `capture` 的回傳影像相對座標及一次性憑證（60 秒過期）。座標操作嘗試會消耗憑證。`session_status`、`cursor_position` 與未傳入 `capture_id` 的 `wait_change` 保留憑證。若用 `wait_change` 重用顯示器基準畫面，查驗時即會消耗憑證，`run` 依各步工具的規則處理。畫面變更後請重新擷取。輸入前後檢查目標、前景、視窗／顯示器幾何、游標及點周圍最多 32×32 像素。hover 變色時先重新擷取；局部範圍外與最後檢查後的畫面變化仍須由操作者確認。詳見[座標操作說明](recognition-app-control.md#mcp-截圖座標操作與長文字)。
 
 ## 操作提示視窗與動作紀錄
 

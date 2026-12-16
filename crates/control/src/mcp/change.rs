@@ -24,6 +24,7 @@ struct Region {
 #[serde(deny_unknown_fields)]
 struct Args {
     target: Option<String>,
+    capture_id: Option<String>,
     display: Option<String>,
     region: Option<Region>,
     threshold: Option<f64>,
@@ -125,6 +126,13 @@ fn parse(args: Value) -> Result<(Args, Poll)> {
             "supply exactly one of target or display",
         ));
     }
+    if a.capture_id.is_some()
+        && (a.display.is_none() || a.region.is_some() || a.settle_ms.unwrap_or(0) != 0)
+    {
+        return Err(Error::InvalidArgument(
+            "capture_id requires display, no region and zero settle_ms",
+        ));
+    }
     let threshold = a.threshold.unwrap_or(0.01);
     if !(0.0..=1.0).contains(&threshold) {
         return Err(Error::InvalidArgument("threshold must be 0..1"));
@@ -159,6 +167,35 @@ enum Source {
     Screen(Display),
 }
 
+/// Preserve Screenshot::region clipping, but read only the requested pixels.
+fn cropped(bounds: Rect, crop: Option<Rect>) -> Result<Rect> {
+    let Some(crop) = crop else { return Ok(bounds) };
+    let r = crop
+        .intersect(&Rect::new(0, 0, bounds.width, bounds.height))
+        .ok_or(Error::InvalidArgument("region does not intersect image"))?;
+    let overflow = Error::InvalidArgument("desktop coordinate overflow");
+    let left = bounds.left.checked_add(r.left).ok_or(overflow)?;
+    let top = bounds
+        .top
+        .checked_add(r.top)
+        .ok_or(Error::InvalidArgument("desktop coordinate overflow"))?;
+    Ok(Rect::new(left, top, r.width, r.height))
+}
+
+fn take_baseline(session: &mut Session, id: &str, display: &str) -> Result<(Rect, Screenshot)> {
+    let proof = session
+        .capture
+        .take()
+        .ok_or(Error::InvalidArgument("missing capture; capture again"))?;
+    if proof.id != id || proof.target.is_some() || proof.display.as_deref() != Some(display) {
+        return Err(Error::InvalidArgument(
+            "capture does not match display; capture again",
+        ));
+    }
+    proof.fresh()?;
+    Ok((proof.region, proof.frame))
+}
+
 /// Runs the MCP tool `name` (wait_change).
 pub(super) fn call(
     session: &mut Session,
@@ -176,7 +213,20 @@ pub(super) fn call(
         .region
         .as_ref()
         .map(|r| Rect::new(r.x, r.y, r.width, r.height));
-    let capture = |session: &mut Session| -> Result<Frame> {
+    // Explicit reuse is restricted to a display proof. Move out its full
+    // pixels once; never refresh its lifetime or reuse it to authorize input.
+    let mut baseline = None;
+    let mut captured_region = None;
+    if let (Some(id), Some(display)) = (&a.capture_id, &a.display) {
+        check()?;
+        let (region, frame) = take_baseline(session, id, display)?;
+        captured_region = Some(region);
+        baseline = Some(frame);
+    }
+    let mut frame = || -> Result<Frame> {
+        if let Some(image) = baseline.take() {
+            return Ok(Frame::Image(image));
+        }
         let gui = session.gui()?;
         let frame = match &source {
             Source::Window(window) => {
@@ -185,23 +235,21 @@ pub(super) fn call(
                     Err(Error::PermissionDenied(_)) => return Ok(Frame::ForegroundLost),
                     Err(e) => return Err(e),
                 }
-                let region = screen_region(gui, window, None)?;
+                let region = cropped(screen_region(gui, window, None)?, crop)?;
                 capture_region(gui, None, region)?
             }
             Source::Screen(display) => {
                 display.validate()?;
-                capture_region(gui, Some(display), display.bounds())?
+                let region = match captured_region {
+                    Some(r) => r,
+                    None => cropped(display.bounds(), crop)?,
+                };
+                capture_region(gui, Some(display), region)?
             }
         };
-        match crop {
-            Some(rect) => frame.region(rect).map(Frame::Image),
-            None => Ok(Frame::Image(frame)),
-        }
+        Ok(Frame::Image(frame))
     };
-    let outcome = {
-        let mut frame = || capture(session);
-        poll_change(&mut frame, &poll, check)?
-    };
+    let outcome = poll_change(&mut frame, &poll, check)?;
     let bounds = outcome
         .bounds
         .map(|b| json!({"left":b.left,"top":b.top,"width":b.width,"height":b.height}));
@@ -238,6 +286,82 @@ mod tests {
 
     fn grey(v: u8) -> Screenshot {
         Screenshot::solid(10, 10, Rgb::new(v, v, v))
+    }
+
+    #[test]
+    fn crop_matches_the_previous_post_capture_clipping() {
+        let bounds = Rect::new(-100, 80, 20, 12);
+        assert_eq!(cropped(bounds, None).unwrap(), bounds);
+        let mut frame = Screenshot::solid(20, 12, Rgb::new(0, 0, 0));
+        for (i, b) in frame.pixels.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        for x in [-20, -5, 0, 3, 18, 25, i32::MAX] {
+            for y in [-7, 0, 2, 10, 12] {
+                let r = Rect::new(x, y, 10, 6);
+                let actual = cropped(bounds, Some(r)).ok().map(|v| {
+                    let relative =
+                        Rect::new(v.left - bounds.left, v.top - bounds.top, v.width, v.height);
+                    assert!(relative.left >= 0 && relative.left + relative.width <= 20);
+                    assert!(relative.top >= 0 && relative.top + relative.height <= 12);
+                    frame.region(relative).unwrap()
+                });
+                assert_eq!(actual, frame.region(r).ok());
+            }
+        }
+    }
+
+    #[test]
+    fn saved_baseline_is_bound_fresh_and_consumed() {
+        let mut session = Session::default();
+        for (id, display, age, window, ok) in [
+            ("c1", "d1", 0, false, true),
+            ("c2", "d1", 0, false, false),
+            ("c1", "d2", 0, false, false),
+            ("c1", "d1", 61, false, false),
+            ("c1", "d1", 0, true, false),
+        ] {
+            let region = Rect::new(-10, 40, 10, 10);
+            session.capture = Some(crate::mcp::input::CaptureProof {
+                id: "c1".into(),
+                display: Some("d1".into()),
+                target: window.then(|| "w1".into()),
+                bounds: region,
+                region,
+                frame: grey(5),
+                image: (5, 5),
+                taken: Instant::now() - Duration::from_secs(age),
+            });
+            let r = take_baseline(&mut session, id, display);
+            assert_eq!(r.is_ok(), ok);
+            if ok {
+                assert_eq!(r.unwrap(), (region, grey(5)));
+            }
+            assert!(take_baseline(&mut session, "c1", "d1").is_err());
+        }
+        for args in [
+            json!({"capture_id":"c","target":"w"}),
+            json!({"capture_id":"c","display":"d","settle_ms":5}),
+            json!({"capture_id":"c","display":"d","region":{"x":0,"y":0,"width":1,"height":1}}),
+        ] {
+            assert!(parse(args).is_err());
+        }
+    }
+
+    #[test]
+    fn zero_timeout_compares_exactly_one_fresh_frame() {
+        for (value, expected) in [(0, false), (255, true)] {
+            let mut frames = [grey(0), grey(value)].into_iter();
+            let out = poll_change(
+                &mut || Ok(Frame::Image(frames.next().expect("unexpected extra read"))),
+                &quick(0, 0.01),
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(frames.len(), 0);
+            assert_eq!(out.changed, expected);
+            assert_eq!(out.ratio, if expected { 1.0 } else { 0.0 });
+        }
     }
 
     #[test]

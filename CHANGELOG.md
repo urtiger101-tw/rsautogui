@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.3 — 2026-12-16
+
+### Performance
+
+- `run` now defaults to zero delay when every step is `cursor_position`, `session_status` or `displays_list`. Pass `settle_ms:100` to retain the old sampling interval. Other batches still default to 100 ms.
+- Skip resizing, drawing and encoding discarded image blocks. The 12 MiB encoded limit applies only to returned images. Keep original pixels, marks, coordinate mapping and single-use checks. Borrow unscaled RGB buffers where possible.
+- Add an optional desktop-pixel `region` to MCP `locate` and `click_image`. Uniqueness is checked inside the selected region.
+- `wait_change` reads the requested area directly. An optional `capture_id` consumes a matching display capture as its baseline.
+- `type_text` accepts `chunk_pause_ms` (5–25 ms). Omitting it preserves the session pause.
+
 ## 0.7.2 — 2026-12-16
 
 ### Fixed

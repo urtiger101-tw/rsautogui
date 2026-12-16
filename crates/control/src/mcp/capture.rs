@@ -11,6 +11,7 @@ use autogui::{Error, Rect, Result, Screenshot};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::time::Instant;
 
 #[derive(Deserialize)]
@@ -25,11 +26,16 @@ struct Target {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CaptureRect {
+pub(super) struct CaptureRect {
     left: i32,
     top: i32,
     width: i32,
     height: i32,
+}
+impl From<CaptureRect> for Rect {
+    fn from(r: CaptureRect) -> Self {
+        Self::new(r.left, r.top, r.width, r.height)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,7 +109,7 @@ fn encode_jpeg(width: u32, height: u32, pixels: &[u8], quality: u8) -> Result<Ve
     Ok(bytes)
 }
 
-fn image_result(frame: Screenshot, mut metadata: Value, encoding: Encoding) -> Result<Value> {
+fn image_result(frame: &Screenshot, mut metadata: Value, encoding: Encoding) -> Result<Value> {
     let expected = u64::from(frame.width) * u64::from(frame.height) * 3;
     if frame.width == 0 || frame.height == 0 || frame.pixels.len() as u64 != expected {
         return Err(Error::InvalidArgument("invalid frame"));
@@ -149,28 +155,58 @@ fn to_i32(v: u32) -> Result<i32> {
 /// The image returned to the agent: `frame` itself, or a copy at most
 /// `max_width` wide with the aspect ratio kept. The proof keeps the
 /// full-resolution frame for its pixel checks.
-fn agent_image(frame: &Screenshot, max_width: Option<u32>) -> Result<Screenshot> {
+fn image_size(frame: &Screenshot, max_width: Option<u32>) -> Result<(u32, u32)> {
     check_max_width(max_width)?;
     let Some(max_width) = max_width.filter(|&w| frame.width > w) else {
-        return Ok(frame.clone());
+        return Ok((frame.width, frame.height));
     };
     let height = (u64::from(frame.height) * u64::from(max_width) + u64::from(frame.width) / 2)
         / u64::from(frame.width);
     let height = u32::try_from(height.max(1))
         .map_err(|_| Error::InvalidArgument("image dimensions overflow"))?;
+    Ok((max_width, height))
+}
+
+/// Only marked or resized images need their own pixels. Keep the original
+/// frame untouched for the single-use proof.
+fn agent_image(frame: &Screenshot, (width, height): (u32, u32)) -> Result<Cow<'_, Screenshot>> {
+    if (width, height) == (frame.width, frame.height) {
+        return Ok(Cow::Borrowed(frame));
+    }
     let source = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(
         frame.width,
         frame.height,
         frame.pixels.as_slice(),
     )
     .ok_or(Error::InvalidArgument("invalid frame"))?;
-    let scaled = image::imageops::thumbnail(&source, max_width, height);
-    Screenshot::new(max_width, height, scaled.into_raw())
+    let scaled = image::imageops::thumbnail(&source, width, height);
+    Screenshot::new(width, height, scaled.into_raw()).map(Cow::Owned)
 }
 /// Image size and scale metadata shared by both capture tools.
-fn image_metadata(metadata: &mut Value, image: &Screenshot, region: Rect) {
-    metadata["image"] = json!({"width":image.width,"height":image.height});
-    metadata["scale"] = json!(f64::from(image.width) / f64::from(region.width.max(1)));
+fn image_metadata(metadata: &mut Value, (width, height): (u32, u32), region: Rect) {
+    metadata["image"] = json!({"width":width,"height":height});
+    metadata["scale"] = json!(f64::from(width) / f64::from(region.width.max(1)));
+}
+
+fn finish(
+    frame: &Screenshot,
+    size: (u32, u32),
+    mut metadata: Value,
+    encoding: Encoding,
+    include_image: bool,
+    marks: &[marks::Mark],
+) -> Result<Value> {
+    if !include_image {
+        // No image block goes on the wire. Avoid resizing, drawing, encoding
+        // and base64, but preserve the coordinate system and proof.
+        metadata["format"] = json!(encoding.name());
+        return Ok(super::session::text(metadata));
+    }
+    let mut image = agent_image(frame, size)?;
+    if !marks.is_empty() {
+        marks::annotate(image.to_mut(), marks);
+    }
+    image_result(&image, metadata, encoding)
 }
 
 /// Runs `capture` or `display_capture`.
@@ -179,10 +215,11 @@ pub(super) fn call(
     name: &str,
     args: Value,
     check: &dyn Fn() -> Result<()>,
+    include_image: bool,
 ) -> Result<Value> {
     match name {
-        "capture" => capture(session, args, check),
-        "display_capture" => display_capture(session, args, check),
+        "capture" => capture(session, args, check, include_image),
+        "display_capture" => display_capture(session, args, check, include_image),
         _ => Err(Error::InvalidArgument("unknown tool")),
     }
 }
@@ -191,13 +228,11 @@ fn display_capture(
     session: &mut Session,
     args: Value,
     check: &dyn Fn() -> Result<()>,
+    include_image: bool,
 ) -> Result<Value> {
     let a: DisplayCapture = decode(args)?;
     let display = session.display(&a.display)?;
-    let region = a
-        .region
-        .map(|r| Rect::new(r.left, r.top, r.width, r.height))
-        .unwrap_or(display.bounds());
+    let region = a.region.map(Rect::from).unwrap_or(display.bounds());
     if region.width <= 0
         || region.height <= 0
         || i64::from(region.width) * i64::from(region.height) > 16_777_216
@@ -211,13 +246,13 @@ fn display_capture(
     check()?;
     let frame = capture_region(session.gui()?, Some(&display), region)?;
     check()?;
-    let image = agent_image(&frame, a.max_width)?;
+    let dimensions = image_size(&frame, a.max_width)?;
     let id = session.next_capture_id()?;
     let taken = Instant::now();
     let mut metadata = json!({"display":a.display,"device_name":display.name(),"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned image; origin at its top-left; use with display (not target)","expires_in_seconds":60,"single_use":true});
-    image_metadata(&mut metadata, &image, region);
-    let size = (to_i32(image.width)?, to_i32(image.height)?);
-    let output = image_result(image, metadata, encoding)?;
+    image_metadata(&mut metadata, dimensions, region);
+    let size = (to_i32(dimensions.0)?, to_i32(dimensions.1)?);
+    let output = finish(&frame, dimensions, metadata, encoding, include_image, &[])?;
     // Screen-level proof: no window, bounds are the captured region.
     session.capture = Some(CaptureProof {
         id,
@@ -232,7 +267,12 @@ fn display_capture(
     Ok(output)
 }
 
-fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -> Result<Value> {
+fn capture(
+    session: &mut Session,
+    args: Value,
+    check: &dyn Fn() -> Result<()>,
+    include_image: bool,
+) -> Result<Value> {
     let a: Target = decode(args)?;
     check_max_width(a.max_width)?;
     let encoding = Encoding::parse(a.format.as_deref(), a.quality)?;
@@ -269,18 +309,16 @@ fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -
         return Err(Error::InvalidArgument("window moved during capture; retry"));
     }
     check()?;
-    let mut image = agent_image(&frame, a.max_width)?;
+    let dimensions = image_size(&frame, a.max_width)?;
     let id = session.next_capture_id()?;
     let taken = Instant::now();
     let mut metadata = json!({"target":a.target,"display":a.display,"region":rect(region),"coordinates":"windows desktop physical pixels","capture_id":id,"pointer_coordinates":"image-relative pixels of the returned image; origin at its top-left","expires_in_seconds":60,"single_use":true});
-    image_metadata(&mut metadata, &image, region);
-    let size = (to_i32(image.width)?, to_i32(image.height)?);
-    if let Some(snapshot) = snapshot {
+    image_metadata(&mut metadata, dimensions, region);
+    let size = (to_i32(dimensions.0)?, to_i32(dimensions.1)?);
+    let marks = if let Some(snapshot) = snapshot {
         // Like ui_snapshot, a marked capture starts a new ref generation.
         let generation = ui::issue_refs(session, &a.target, &snapshot)?;
-        let (picked, truncated) =
-            marks::select(&snapshot.nodes, region, (image.width, image.height));
-        marks::annotate(&mut image, &picked);
+        let (picked, truncated) = marks::select(&snapshot.nodes, region, dimensions);
         metadata["marks"] = Value::Array(
             picked
                 .iter()
@@ -290,8 +328,18 @@ fn capture(session: &mut Session, args: Value, check: &dyn Fn() -> Result<()>) -
                 .collect(),
         );
         metadata["marks_truncated"] = json!(truncated);
-    }
-    let output = image_result(image, metadata, encoding)?;
+        picked
+    } else {
+        Vec::new()
+    };
+    let output = finish(
+        &frame,
+        dimensions,
+        metadata,
+        encoding,
+        include_image,
+        &marks,
+    )?;
     session.capture = Some(CaptureProof {
         id,
         target: Some(a.target),
@@ -347,7 +395,7 @@ mod tests {
     #[test]
     fn png_result_is_lossless_and_structured() {
         let frame = synthetic_frame(64, 48);
-        let r = image_result(frame.clone(), json!({"capture_id":"c1"}), Encoding::Png).unwrap();
+        let r = image_result(&frame, json!({"capture_id":"c1"}), Encoding::Png).unwrap();
         assert_eq!(
             r["structuredContent"],
             json!({"capture_id":"c1","format":"png"})
@@ -360,14 +408,14 @@ mod tests {
         assert_eq!(decoded.into_raw(), frame.pixels);
         let mut bad = frame;
         bad.pixels.pop();
-        assert!(image_result(bad, json!({}), Encoding::Png).is_err());
+        assert!(image_result(&bad, json!({}), Encoding::Png).is_err());
     }
 
     #[test]
     fn jpeg_result_is_smaller_and_keeps_dimensions() {
         let frame = synthetic_frame(256, 144);
-        let png = image_result(frame.clone(), json!({}), Encoding::Png).unwrap();
-        let jpeg = image_result(frame, json!({}), Encoding::Jpeg(75)).unwrap();
+        let png = image_result(&frame, json!({}), Encoding::Png).unwrap();
+        let jpeg = image_result(&frame, json!({}), Encoding::Jpeg(75)).unwrap();
         assert_eq!(jpeg["content"][1]["mimeType"], "image/jpeg");
         assert_eq!(jpeg["structuredContent"]["format"], "jpeg");
         let data = |r: &Value| {
@@ -396,7 +444,7 @@ mod tests {
             ("display_capture", json!({"display":"d1","marks":true})),
             ("display_capture", json!({"display":"d1","quality":90})),
         ] {
-            let error = call(&mut s, name, args.clone(), &|| Ok(())).unwrap_err();
+            let error = call(&mut s, name, args.clone(), &|| Ok(()), true).unwrap_err();
             let code = crate::mcp::errors::report(&error).code;
             assert_eq!(
                 code,
@@ -437,24 +485,44 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_preserves_scaled_coordinates_and_format() {
+        let frame = synthetic_frame(640, 480);
+        let size = image_size(&frame, Some(320)).unwrap();
+        for enc in [Encoding::Png, Encoding::Jpeg(75)] {
+            let mut meta = json!({"capture_id":"c8"});
+            image_metadata(&mut meta, size, Rect::new(0, 0, 640, 480));
+            let plain = finish(&frame, size, meta.clone(), enc, false, &[]).unwrap();
+            let wire = finish(&frame, size, meta, enc, true, &[]).unwrap();
+            assert_eq!(plain["structuredContent"], wire["structuredContent"]);
+            assert_eq!(plain["content"].as_array().unwrap().len(), 1);
+            assert_eq!(wire["content"][1]["type"], "image");
+        }
+    }
+
+    #[test]
     fn max_width_downscales_only_wider_frames_and_rejects_bad_values() {
         let frame = synthetic_frame(1000, 601);
-        assert_eq!(agent_image(&frame, None).unwrap(), frame);
-        assert_eq!(agent_image(&frame, Some(1000)).unwrap(), frame);
-        assert_eq!(agent_image(&frame, Some(4096)).unwrap(), frame);
-        let small = agent_image(&frame, Some(500)).unwrap();
+        for max in [None, Some(1000), Some(4096)] {
+            let size = image_size(&frame, max).unwrap();
+            assert!(matches!(
+                agent_image(&frame, size).unwrap(),
+                Cow::Borrowed(_)
+            ));
+        }
+        let size = image_size(&frame, Some(500)).unwrap();
+        let small = agent_image(&frame, size).unwrap();
         assert_eq!((small.width, small.height), (500, 301));
         assert_eq!(small.pixels.len(), 500 * 301 * 3);
         for bad in [0, 255, 16_385] {
             assert!(matches!(
-                agent_image(&frame, Some(bad)),
+                image_size(&frame, Some(bad)),
                 Err(Error::InvalidArgument(_))
             ));
             assert!(check_max_width(Some(bad)).is_err());
         }
         assert!(check_max_width(None).is_ok());
         let mut metadata = json!({});
-        image_metadata(&mut metadata, &small, Rect::new(0, 0, 1000, 601));
+        image_metadata(&mut metadata, size, Rect::new(0, 0, 1000, 601));
         assert_eq!(metadata["image"], json!({"width":500,"height":301}));
         assert_eq!(metadata["scale"], json!(0.5));
     }

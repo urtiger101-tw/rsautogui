@@ -6,7 +6,9 @@ rsautogui 提供 Rust 原生桌面自動化，包含 Windows UI Automation、畫
 
 The `autogui` library is independently implemented in Rust and modeled on PyAutoGUI 0.9.x. It provides mouse and keyboard input, fail-safe handling, primary-screen capture, image matching, and Windows window control. This project is not affiliated with PyAutoGUI.
 
-0.7.2 會在每一下點擊前核對游標位置，並在 UI Automation 實體點擊前確認游標下的控制項。遇到連點中斷或按鈕改名，請先[重新確認目標與操作結果](docs/ui-automation.md#點擊前的確認與中斷處理)。
+0.7.3 加快 MCP 批次查詢與區域畫面比對，省去未回傳圖片的編碼。需要定時採樣時請明訂 `settle_ms`。[效能實測](docs/performance.md) · [區域搜尋與基準畫面範例](docs/recognition-app-control.md#縮小搜尋與重用基準畫面)
+
+AutoGui 會在每一下點擊前核對游標位置，並在 UI Automation 實體點擊前確認游標下的控制項。遇到連點中斷或按鈕改名，請先[重新確認目標與操作結果](docs/ui-automation.md#點擊前的確認與中斷處理)。
 
 ## 快速開始
 
@@ -14,7 +16,7 @@ The `autogui` library is independently implemented in Rust and modeled on PyAuto
 
 在 Windows 10 1703 以上（x64）開啟 [GitHub Releases](https://github.com/urtiger101-tw/rsautogui/releases/latest)，下載安裝程式或 ZIP，以及同一版的 `SHA256SUMS.txt`。[核對 SHA-256](docs/agent-installation.md#核對下載檔) 後，選一種方式安裝。
 
-- **安裝程式**　執行 `AutoGui-0.7.2-setup.exe`，勾選要使用的 Skill 和 MCP。升級前先關閉正在使用 AutoGui 的 Agent。
+- **安裝程式**　執行 `AutoGui-0.7.3-setup.exe`，勾選要使用的 Skill 和 MCP。升級前先關閉正在使用 AutoGui 的 Agent。
 - **ZIP**　解壓縮整包後執行 `install.cmd`。升級前先用舊版 `uninstall.ps1` 解除安裝，保留自己的設定備份。
 
 預設安裝到 `%LOCALAPPDATA%\Programs\AutoGui`，不需管理員權限，也不會修改 PATH。安裝後重新啟動所選 Agent，並在 PowerShell 檢查版本與環境。

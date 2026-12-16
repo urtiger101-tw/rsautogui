@@ -254,6 +254,17 @@ impl Session {
         args: Value,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Value> {
+        self.call_with_output(name, args, check, true)
+    }
+
+    /// Batch steps still take the normal logging, safety and cancellation path.
+    pub(super) fn call_with_output(
+        &mut self,
+        name: &str,
+        args: Value,
+        check: &dyn Fn() -> Result<()>,
+        include_image: bool,
+    ) -> Result<Value> {
         let started = Instant::now();
         let config = crate::user_config::load();
         self.marker_on = config.overlay;
@@ -269,7 +280,7 @@ impl Session {
             (window, crate::action_log::redact_tool_args(name, &args))
         });
         let in_run = self.depth > 0;
-        let result = DepthGuard::enter(self).dispatch(name, args, check);
+        let result = DepthGuard::enter(self).dispatch(name, args, check, include_image);
         // A tool that saw the chord itself (AutoGui::before_action, a guarded
         // check) reports `stopped` before the poller may have sampled it;
         // latch it so later input stays refused.
@@ -290,6 +301,7 @@ impl Session {
         name: &str,
         args: Value,
         check: &dyn Fn() -> Result<()>,
+        include_image: bool,
     ) -> Result<Value> {
         // Once the stop chord was seen, input stays refused until restart.
         self.stop.arm();
@@ -332,7 +344,9 @@ impl Session {
                     json!({"x":point.x,"y":point.y,"coordinates":"windows desktop physical pixels; origin at primary top-left"}),
                 ))
             }
-            "capture" | "display_capture" => super::capture::call(self, name, args, check),
+            "capture" | "display_capture" => {
+                super::capture::call(self, name, args, check, include_image)
+            }
             "windows_list" | "window_wait" | "app_launch" | "window_control"
             | "window_to_display" => super::window::call(self, name, args, check),
             "click_at" | "scroll" | "pointer_move" | "drag" | "drag_path" => {

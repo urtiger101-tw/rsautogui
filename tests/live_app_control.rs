@@ -393,6 +393,77 @@ fn capture_bounds(metadata: &serde_json::Value) -> Rect {
 
 #[cfg(all(feature = "agent", feature = "uia"))]
 #[test]
+#[ignore = "requires AUTOGUI_LIVE=1 and AUTOGUI_MCP_EXE, only edits a private fixture"]
+fn verifies_fast_input_and_batch_proofs() {
+    use serde_json::json;
+    assert_eq!(std::env::var("AUTOGUI_LIVE").as_deref(), Ok("1"));
+    let gui = AutoGui::new().unwrap();
+    let title = format!("AutoGui throughput {}", std::process::id());
+    let fixture = Fixture::open(&title, gui.position().unwrap());
+    let window = gui.get_windows_with_title(&title).unwrap().remove(0);
+    assert_eq!(window.hwnd(), fixture.handles.window);
+    window.activate().unwrap();
+    let mut client = mcp_client::Client::start(&std::env::var("AUTOGUI_MCP_EXE").unwrap());
+    let list = client.tool("windows_list", json!({"title":title}));
+    assert_eq!(list["windows"].as_array().unwrap().len(), 1);
+    let target = &list["windows"][0]["target"];
+    let edit = autogui::center(native_rect(fixture.handles.edit));
+    let batch = client.tool(
+        "run",
+        json!({
+            "steps":[{"tool":"capture","arguments":{"target":target,"marks":true,"max_width":320}}]
+        }),
+    );
+    let meta = &batch["results"][0]["result"];
+    assert!(meta["marks"].as_array().is_some_and(|m| !m.is_empty()));
+    let id = &meta["capture_id"];
+    let bounds = &meta["region"];
+    let scale = meta["scale"].as_f64().unwrap();
+    let x = ((i64::from(edit.x) - bounds["left"].as_i64().unwrap()) as f64 * scale).round() as i32;
+    let y = ((i64::from(edit.y) - bounds["top"].as_i64().unwrap()) as f64 * scale).round() as i32;
+    client.tool(
+        "click_at",
+        json!({"target":target,"capture_id":id,"x":x,"y":y}),
+    );
+    let snapshot = client.tool("ui_snapshot", json!({"target":target}));
+    let field = snapshot["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["role"] == "Edit" && n["focused"] == true)
+        .expect("fixture edit has focus");
+    let text = "中🙂Rust123".repeat(125);
+    let start = Instant::now();
+    let result = client.tool(
+        "ui_set_value",
+        json!({"target":target,"element":field["element"],"text":text}),
+    );
+    assert_eq!(result["value_matches"], true);
+    assert_eq!(native_text(fixture.handles.edit), text);
+    eprintln!(
+        "ValuePattern 1125 scalars verified in {:?}",
+        start.elapsed()
+    );
+    for ms in [25, 5] {
+        assert!(window.is_active().unwrap());
+        client.tool("hotkey", json!({"target":target,"keys":["ctrl","a"]}));
+        let sample = format!("{ms:02}{}", "中🙂Rust123".repeat(10));
+        let start = Instant::now();
+        client.tool(
+            "type_text",
+            json!({"target":target,"text":sample,"chunk_pause_ms":ms}),
+        );
+        let sent = start.elapsed();
+        wait_until(|| native_text(fixture.handles.edit) == sample);
+        eprintln!(
+            "chunk_pause_ms={ms} sent {sent:?} verified {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[cfg(all(feature = "agent", feature = "uia"))]
+#[test]
 #[ignore = "requires AUTOGUI_LIVE=1 and AUTOGUI_MCP_EXE, clicks only a private fixture"]
 fn guards_native_click_targets() {
     use serde_json::json;
@@ -864,6 +935,48 @@ fn recognizes_and_controls_own_native_app() {
         gui.move_to_xy(button.x, button.y).unwrap();
         std::thread::sleep(Duration::from_millis(250));
         let region = json!({"left":bounds.left,"top":bounds.top,"width":bounds.width,"height":bounds.height});
+        // Reuse a scaled, cropped display capture without returning image bytes.
+        // The button is stable here, and its label is under fixture control.
+        let b = native_rect(fixture.handles.button);
+        let strip = json!({"left":bounds.left, "top":b.top,"width":bounds.width,"height":b.height});
+        assert!(bounds.width > 256);
+        let stable = client.tool("run", json!({"settle_ms":0,"steps":[
+            {"tool":"display_capture","arguments":{"display":primary,"region":strip,"max_width":256}},
+            {"tool":"wait_change","arguments":{"display":primary,"capture_id":"$last","timeout":0}}
+        ]}));
+        assert_eq!(stable["results"][1]["result"]["changed"], false, "{stable}");
+        let used = &stable["results"][0]["result"]["capture_id"];
+        assert!(used.is_string());
+        assert_eq!(
+            client.raw_tool(
+                "click_at",
+                json!({"display":primary,"capture_id":used,"x":1,"y":1})
+            )["isError"],
+            true
+        );
+        let baseline = client.tool(
+            "display_capture",
+            json!({"display":primary,"region":strip,"max_width":256}),
+        );
+        let label = native_text(fixture.handles.button);
+        let relabel = |value: &str| {
+            // SAFETY: the fixture owns the live button and wide provides a NUL-terminated buffer for this call.
+            unsafe {
+                SetWindowTextW(fixture.handles.button as HWND, wide(value).as_ptr());
+                UpdateWindow(fixture.handles.button as HWND);
+            }
+        };
+        relabel("New label for comparison");
+        let changed = client.tool(
+            "wait_change",
+            json!({
+                "display":primary,"capture_id":baseline["capture_id"],"threshold":0.001,"timeout":1
+            }),
+        );
+        relabel(&label);
+        assert_eq!(changed["changed"], true, "{changed}");
+        assert!(changed["ratio"].as_f64().unwrap() >= 0.001);
+        std::thread::sleep(Duration::from_millis(100));
         let shot = client.tool(
             "display_capture",
             json!({"display":primary,"region":region}),
@@ -900,14 +1013,19 @@ fn recognizes_and_controls_own_native_app() {
         assert!(window.is_active().unwrap());
         gui.click_xy(edit.x, edit.y).unwrap();
         std::thread::sleep(Duration::from_millis(250));
-        client.tool(
+        let full = client.tool(
             "locate",
             json!({"target":target,"template":template_path,"confidence":0.95,"timeout":2}),
         );
-        client.tool(
-            "click_image",
-            json!({"target":target,"template":template_path,"confidence":0.95,"timeout":2}),
-        );
+        let region = full["rect"].clone();
+        let scoped = json!({"target":target,"template":template_path,"region":region,"confidence":0.95,"timeout":2});
+        assert_eq!(client.tool("locate", scoped.clone())["rect"], region);
+        let mut outside = scoped.clone();
+        outside["region"]["left"] = json!(-100000);
+        let failed = client.raw_tool("click_image", outside);
+        assert_eq!(failed["structuredContent"]["code"], "invalid_argument");
+        assert_eq!(fixture.clicks.load(Ordering::SeqCst), count);
+        assert_eq!(client.tool("click_image", scoped)["rect"], region);
         wait_until(|| fixture.clicks.load(Ordering::SeqCst) == count + 1);
         let edit = autogui::center(native_rect(fixture.handles.edit));
         gui.click_xy(edit.x, edit.y).unwrap();

@@ -171,25 +171,22 @@ pub(crate) fn screen_region(
         ))
 }
 
-/// Holds `Settings::pause` at zero for one control-layer read and restores
-/// it on drop, also on unwind. The library's fail-safe checks still run;
-/// input and window changes keep their pause.
-struct ReadWithoutPause<'a> {
-    gui: &'a mut AutoGui,
+/// Temporarily override the post-operation pause for a single control call.
+/// The fail-safe, emergency stop and per-character checks still run.
+pub(crate) fn with_pause<T>(
+    gui: &mut AutoGui,
     pause: Duration,
-}
-
-impl<'a> ReadWithoutPause<'a> {
-    fn new(gui: &'a mut AutoGui) -> Self {
-        let pause = std::mem::take(&mut gui.settings_mut().pause);
-        Self { gui, pause }
+    op: impl FnOnce(&mut AutoGui) -> autogui::Result<T>,
+) -> autogui::Result<T> {
+    struct Restore<'a>(&'a mut AutoGui, Duration);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.settings_mut().pause = self.1;
+        }
     }
-}
-
-impl Drop for ReadWithoutPause<'_> {
-    fn drop(&mut self) {
-        self.gui.settings_mut().pause = self.pause;
-    }
+    let original = std::mem::replace(&mut gui.settings_mut().pause, pause);
+    let guard = Restore(gui, original);
+    op(guard.0)
 }
 
 /// Reads `region` (desktop physical pixels) without `Settings::pause`.
@@ -198,11 +195,10 @@ pub(crate) fn capture_region(
     display: Option<&Display>,
     region: Rect,
 ) -> autogui::Result<Screenshot> {
-    let read = ReadWithoutPause::new(gui);
-    match display {
-        Some(display) => read.gui.screenshot_display_region(display, region),
-        None => read.gui.screenshot_region(region),
-    }
+    with_pause(gui, Duration::ZERO, |g| match display {
+        Some(display) => g.screenshot_display_region(display, region),
+        None => g.screenshot_region(region),
+    })
 }
 
 /// The read half of one locate poll: captures `region` and lists template
@@ -219,9 +215,9 @@ pub(crate) fn read_matches(
         confidence,
         ..Default::default()
     };
-    ReadWithoutPause::new(gui)
-        .gui
-        .locate_all(needle, &frame, &options)
+    with_pause(gui, Duration::ZERO, |g| {
+        g.locate_all(needle, &frame, &options)
+    })
 }
 
 pub(crate) fn scaled_template(path: &str, scale: f64) -> autogui::Result<Screenshot> {
@@ -241,22 +237,47 @@ pub(crate) fn scaled_template(path: &str, scale: f64) -> autogui::Result<Screens
     Screenshot::new(width, height, scaled.into_raw())
 }
 
+pub(crate) struct SearchOptions {
+    pub confidence: Option<f32>,
+    pub timeout: Duration,
+    pub region: Option<Rect>,
+}
+
+/// The caller can narrow the search but never extend it outside the visible
+/// target. Clipping silently could hide an ambiguous second match.
+pub(crate) fn search_area(visible: Rect, requested: Option<Rect>) -> autogui::Result<Rect> {
+    let Some(region) = requested else {
+        return Ok(visible);
+    };
+    if region.intersect(&visible) != Some(region) {
+        return Err(Error::InvalidArgument(
+            "search region must fit inside the target on the selected display",
+        ));
+    }
+    Ok(region)
+}
+
 pub(crate) fn locate_target(
     gui: &mut AutoGui,
     window: &Window,
     needle: &Screenshot,
-    confidence: Option<f32>,
-    timeout: Duration,
+    options: SearchOptions,
     display: Option<&Display>,
     check_cancelled: &dyn Fn() -> autogui::Result<()>,
 ) -> autogui::Result<(Rect, Rect)> {
     let start = Instant::now();
+    let SearchOptions {
+        confidence,
+        timeout,
+        region: requested,
+    } = options;
     gui.set_raise_image_not_found(false);
     loop {
         check_cancelled()?;
         active(window)?;
         // The visible frame only, like capture.
         let (window_rect, region) = cover::visible_geometry(gui, window, display)?;
+        let region = search_area(region, requested)?;
         let matches = read_matches(gui, display, region, needle, confidence)?;
         if window.is_active()? && window.visible_bounds()? == window_rect {
             if matches.len() > 1 {
@@ -541,8 +562,11 @@ fn run(mut args: Vec<String>) -> autogui::Result<()> {
                 &mut gui,
                 &window,
                 &needle,
-                confidence,
-                timeout,
+                SearchOptions {
+                    confidence,
+                    timeout,
+                    region: None,
+                },
                 display.as_ref(),
                 &|| Ok(()),
             )?;

@@ -879,7 +879,7 @@
   {
     "name": "locate",
     "title": "Locate Image",
-    "description": "Activate target and find one template in its visible selected-display region (default primary). Returns desktop physical coordinates, possibly negative. Multiple/no matches fail. Exact and confidence are mutually exclusive.",
+    "description": "Activate target and find one template in its visible selected-display region (default primary). Returns desktop physical coordinates, possibly negative. Multiple/no matches fail. Exact and confidence are mutually exclusive. Set region to restrict matching to a known area.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -920,6 +920,37 @@
         "display": {
           "type": "string",
           "description": "Display reference from the latest displays_list in this connection; re-list after topology changes. Omit to use the primary monitor."
+        },
+        "region": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "integer",
+              "description": "Left edge in desktop physical pixels (may be negative on multi-monitor layouts)."
+            },
+            "top": {
+              "type": "integer",
+              "description": "Top edge in desktop physical pixels (may be negative on multi-monitor layouts)."
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Width in physical pixels."
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Height in physical pixels."
+            }
+          },
+          "required": [
+            "left",
+            "top",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false,
+          "description": "Optional desktop physical pixels (left, top, width, height). Must fit entirely inside the visible target on the selected display. Only matches within this area count, including duplicates."
         }
       },
       "required": [
@@ -989,7 +1020,7 @@
   {
     "name": "click_image",
     "title": "Click Image",
-    "description": "Recognize one image in the target's visible frame then recheck pixels, foreground and geometry before sending a real click. Refused (permission_denied, not retryable) when another window in front of the target shows at or receives the click point. Inspect capture first; template must be distinctive.",
+    "description": "Recognize one image in the target's visible frame then recheck pixels, foreground and geometry before sending a real click. Refused (permission_denied, not retryable) when another window in front of the target shows at or receives the click point. Inspect capture first; template must be distinctive. Set region to restrict matching to a known area.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1030,6 +1061,37 @@
         "display": {
           "type": "string",
           "description": "Display reference from the latest displays_list in this connection; re-list after topology changes. Omit to use the primary monitor."
+        },
+        "region": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "integer",
+              "description": "Left edge in desktop physical pixels (may be negative on multi-monitor layouts)."
+            },
+            "top": {
+              "type": "integer",
+              "description": "Top edge in desktop physical pixels (may be negative on multi-monitor layouts)."
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Width in physical pixels."
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Height in physical pixels."
+            }
+          },
+          "required": [
+            "left",
+            "top",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false,
+          "description": "Optional desktop physical pixels (left, top, width, height). Must fit entirely inside the visible target on the selected display. Only matches within this area count, including duplicates."
         }
       },
       "required": [
@@ -1826,7 +1888,7 @@
   {
     "name": "type_text",
     "title": "Type Text",
-    "description": "Activate target and send Unicode text to the focused control, in batches of at most 32 Unicode scalar values. Rechecks foreground and cancellation before every batch; preserves per-character fail-safe checks. Partial text (up to one batch after focus changes) may be sent before cancellation/failure.",
+    "description": "Activate target and send Unicode text to the focused control, in batches of at most 32 Unicode scalar values. Rechecks foreground and cancellation before every batch; preserves per-character fail-safe checks. Partial text (up to one batch after focus changes) may be sent before cancellation/failure. Prefer ui_set_value for whole-field replacement when supported.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1838,6 +1900,13 @@
           "type": "string",
           "description": "Text to enter; no shell evaluation",
           "maxLength": 4096
+        },
+        "chunk_pause_ms": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 25,
+          "default": 25,
+          "description": "Pause after each chunk, in ms. Reduce only for a tested receiver. Check the resulting text before any more input."
         }
       },
       "required": [
@@ -2546,7 +2615,7 @@
   {
     "name": "wait_change",
     "title": "Wait for Visual Change",
-    "description": "Read-only. Take a baseline frame of a window (target, must be in the foreground) or a whole display (display), optionally after settle_ms, then compare a fresh frame every 100 ms until the share of changed pixels reaches threshold. A pixel changed when any channel differs by more than tolerance. Supply exactly one of target or display; region (image-relative x, y, width, height) limits the comparison. Never sends input and does not consume or create a capture proof. A timeout is NOT an error: it returns changed=false with the largest ratio seen. Cancellable. Use it instead of fixed sleeps after a click or keystroke.",
+    "description": "Read-only. Take a baseline frame of a window (target, must be in the foreground) or a whole display (display), optionally after settle_ms, then compare a fresh frame every 100 ms until the share of changed pixels reaches threshold. A pixel changed when any channel differs by more than tolerance. Supply exactly one of target or display; region (image-relative x, y, width, height) limits the comparison. Never sends input. Preserves the current proof unless capture_id is supplied to reuse and consume that baseline. A timeout is NOT an error: it returns changed=false with the largest ratio seen. Cancellable. Use it instead of fixed sleeps after a click or keystroke.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2618,6 +2687,10 @@
           "maximum": 2000,
           "default": 0,
           "description": "Wait this long before taking the baseline, e.g. to skip an animation you triggered."
+        },
+        "capture_id": {
+          "type": "string",
+          "description": "Consume the latest unused display_capture on this display as the baseline, including its region at original resolution. Omit target, region and settle_ms. Single use within 60 seconds. Looking up a proof consumes it even on an ID or display mismatch."
         }
       },
       "additionalProperties": false
@@ -3302,7 +3375,7 @@
   {
     "name": "run",
     "title": "Run Steps",
-    "description": "Run 1 to 8 tool calls in order in one request, each through the normal tool path (capture proofs, corner fail-safe, emergency stop and cancellation all still apply), waiting settle_ms between steps. Stops at the first failed step. The batch itself succeeds even when a step failed: read completed, stopped_at and the per-step error. Use \"$last\" as a step's capture_id to refer to the newest capture taken inside this batch. run, app_launch, screensaver, vision_ask and window_find with ask_model:true cannot be used as steps. Intermediate images are dropped; with image=last the final step's image is returned. Prefer short batches that end in a capture so the result can be verified.",
+    "description": "Run 1 to 8 tool calls in order in one request, each through the normal tool path (capture proofs, corner fail-safe, emergency stop and cancellation all still apply), waiting settle_ms between steps. Stops at the first failed step. The batch itself succeeds even when a step failed: read completed, stopped_at and the per-step error. Use \"$last\" as a step's capture_id to refer to the newest capture taken inside this batch. run, app_launch, screensaver, vision_ask and window_find with ask_model:true cannot be used as steps. Intermediate images are not encoded; with image=last the final step's image is returned. Prefer short batches that end in a capture so the result can be verified.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -3334,8 +3407,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 2000,
-          "default": 100,
-          "description": "Pause between steps."
+          "description": "Pause between steps. Defaults to 0 for batches containing only cursor_position, displays_list and session_status, otherwise 100. Set explicitly for timed sampling."
         },
         "image": {
           "type": "string",
@@ -3344,7 +3416,7 @@
             "last"
           ],
           "default": "none",
-          "description": "none drops all step images; last keeps the final step's image."
+          "description": "none returns metadata only. last returns an image only if the final step supplies one. Only returned images are encoded and checked against the 12 MiB transfer limit."
         }
       },
       "required": [
