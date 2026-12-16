@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2 — 2026-12-16
+
+### Fixed
+
+- Check the exact cursor position before each press. MCP `click_at` rechecks the destination between clicks and reports interrupted sequences to avoid replaying a click that already reached the app.
+- Bind element references to the observed name, role and AutomationId as well as RuntimeId (or the walk index when no RuntimeId is available). A renamed control requires a fresh snapshot.
+- For physical UI Automation clicks, verify the control under the cursor after positioning. A sibling covering the centre now stops the click. For composite controls, select the intended child or use a supported UI Automation pattern.
+
+### Verification
+
+- Added Windows regression coverage for cursor drift, stale references, overlapping controls, recovery and native double-click delivery. Updated the live fixture to use the visible capture region and the 29-tool catalog.
+
 ## 0.7.1 — 2026-12-12
 
 ### Fixed
